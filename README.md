@@ -121,4 +121,4 @@ By default LanHare checks the configured registry override (`HKCU\Software\LanHa
 
 ## License
 
-Released under the [MIT License](LICENSE) — © 2026 vivekX86. Forks and modifications must preserve the copyright and license notice.
+[Apache License 2.0](LICENSE) — © 2026 vivekX86. See [NOTICE](NOTICE).

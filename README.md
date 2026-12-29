@@ -118,3 +118,7 @@ By default LanHare checks the configured registry override (`HKCU\Software\LanHa
 - `ui.desktop` is intentionally omitted because its `win/desktop_win.c` does not compile under MSVC x86 clang (`__asm__`); native Windows integration lives in `native/bshare_win.c`.
 - Internal Blood namespace and legacy registry keys retain `bshare` for compatibility with existing settings.
 - Built as a native rewrite/upgrade inspired by LanHare v1.0.12.
+
+## License
+
+Released under the [MIT License](LICENSE) — © 2026 vivekX86. Forks and modifications must preserve the copyright and license notice.

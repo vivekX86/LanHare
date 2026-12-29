@@ -37,4 +37,4 @@ blood build bshare.main -o bin\LanHare.exe
 
 ## License
 
-[Apache License 2.0](LICENSE) — © 2026 vivekX86. See [NOTICE](NOTICE).
+[Apache License 2.0](LICENSE) — © 2026 vivekX86.

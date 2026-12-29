@@ -1,0 +1,166 @@
+namespace bshare.nbd
+
+pub const MBR_DATA_OFFSET: u64 = 1_048_576 // 1 MiB (2048 sectors)
+pub const MBR_START_LBA: u32 = 2048
+pub const SECTOR_SIZE: u64 = 512
+
+pub const OPT_MAGIC: u64 = 0x4948_4156_454F_5054 // "IHAVEOPT"
+pub const REP_MAGIC: u64 = 0x0003_E889_0455_65A9
+pub const REQ_MAGIC: u32 = 0x2560_9513
+pub const RPL_MAGIC: u32 = 0x6744_6698
+
+pub const FLAG_FIXED_NEWSTYLE: u16 = 1
+pub const FLAG_NO_ZEROES: u16 = 2
+pub const TRANS_FLAG_HAS_FLAGS: u16 = 1
+pub const TRANS_FLAG_READ_ONLY: u16 = 2
+pub const TRANS_FLAG_SEND_FLUSH: u16 = 4
+
+pub const OPT_EXPORT_NAME: u32 = 1
+pub const OPT_ABORT: u32 = 2
+pub const OPT_INFO: u32 = 6
+pub const OPT_GO: u32 = 7
+
+pub const REP_ACK: u32 = 1
+pub const REP_INFO: u32 = 3
+pub const REP_ERR_UNSUP: u32 = 0x8000_0001
+
+pub const CMD_READ: u16 = 0
+pub const CMD_WRITE: u16 = 1
+pub const CMD_DISC: u16 = 2
+pub const CMD_FLUSH: u16 = 3
+
+pub const ERR_EPERM: u32 = 1
+pub const ERR_EIO: u32 = 5
+pub const ERR_EINVAL: u32 = 22
+
+pub const MAX_READ_LEN: u32 = 16_777_216 // 16 MiB
+
+/// Reads big-endian integers from a byte slice.
+pub fn rd_be16(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+pub fn rd_be32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24)
+        | (b[off + 1].to_u32() << 16)
+        | (b[off + 2].to_u32() << 8)
+        | b[off + 3].to_u32()
+}
+
+pub fn rd_be64(b: [u8], off: u64) -> u64 {
+    (rd_be32(b, off).to_u64() << 32) | rd_be32(b, off + 4).to_u64()
+}
+
+pub fn wr_le32(mut b: [u8], off: u64, v: u32) {
+    b[off] = (v & 0xFF).to_u8()
+    b[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    b[off + 2] = ((v >> 16) & 0xFF).to_u8()
+    b[off + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+/// Builds LanHare's synthetic 512-byte MBR exposing the backing volume at LBA 2048 (1 MiB offset).
+pub fn build_synthetic_mbr(volume_bytes: u64) -> Vec<u8> {
+    let mbr = Vec.filled<u8>(512, 0)
+    // Unique Disk Signature "LANH" (kept identical to LanHare for partition ID compatibility)
+    mbr[440] = 0x4C
+    mbr[441] = 0x41
+    mbr[442] = 0x4E
+    mbr[443] = 0x48
+
+    let raw_sectors = volume_bytes / SECTOR_SIZE
+    let max_sectors: u64 = 0xFFFF_FFFE - MBR_START_LBA.to_u64()
+    let len_sectors = if (raw_sectors > max_sectors) { max_sectors.to_u32() } else { raw_sectors.to_u32() }
+
+    // Partition 1 entry at offset 446
+    mbr[446] = 0x00 // not active
+    mbr[447] = 0x20
+    mbr[448] = 0x21
+    mbr[449] = 0x00
+    mbr[450] = 0x07 // IFS / NTFS / exFAT
+    mbr[451] = 0xFE
+    mbr[452] = 0xFF
+    mbr[453] = 0xFF
+
+    // Start LBA (LE u32) = 2048
+    mbr[454] = (MBR_START_LBA & 0xFF).to_u8()
+    mbr[455] = ((MBR_START_LBA >> 8) & 0xFF).to_u8()
+    mbr[456] = ((MBR_START_LBA >> 16) & 0xFF).to_u8()
+    mbr[457] = ((MBR_START_LBA >> 24) & 0xFF).to_u8()
+
+    // Sector count (LE u32)
+    mbr[458] = (len_sectors & 0xFF).to_u8()
+    mbr[459] = ((len_sectors >> 8) & 0xFF).to_u8()
+    mbr[460] = ((len_sectors >> 16) & 0xFF).to_u8()
+    mbr[461] = ((len_sectors >> 24) & 0xFF).to_u8()
+
+    // Boot signature 0x55AA
+    mbr[510] = 0x55
+    mbr[511] = 0xAA
+    move mbr
+}
+
+@derive(Copy, Eq)
+pub struct NbdRequest {
+    pub magic: u32
+    pub cmd_type: u16
+    pub handle: u64
+    pub offset: u64
+    pub length: u32
+}
+
+/// Decodes a 28-byte NBD transmission request header.
+pub fn parse_request(pkt: [u8]) -> Option<NbdRequest> {
+    if (pkt.len() < 28) { return .None }
+    let magic = rd_be32(pkt, 0)
+    let raw_type = rd_be32(pkt, 4)
+    let handle = rd_be64(pkt, 8)
+    let offset = rd_be64(pkt, 16)
+    let length = rd_be32(pkt, 24)
+    .Some(NbdRequest {
+        magic,
+        cmd_type: (raw_type & 0xFFFF).to_u16(),
+        handle,
+        offset,
+        length,
+    })
+}
+
+/// Encodes a 16-byte NBD simple reply header.
+pub fn encode_reply_header(error: u32, handle: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u32_be(RPL_MAGIC)
+    out.push_u32_be(error)
+    out.push_u64_be(handle)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes the 18-byte fixed-newstyle NBD server greeting.
+pub fn encode_server_greeting() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(18)
+    out.push_str("NBDMAGIC")
+    out.push_u64_be(OPT_MAGIC)
+    out.push_u16_be(FLAG_FIXED_NEWSTYLE | FLAG_NO_ZEROES)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes an NBD option reply header (20 bytes) plus optional payload bytes.
+pub fn encode_opt_reply(opt: u32, reply_type: u32, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20 + payload.len())
+    out.push_u64_be(REP_MAGIC)
+    out.push_u32_be(opt)
+    out.push_u32_be(reply_type)
+    out.push_u32_be(payload.len().to_u32())
+    if (!payload.is_empty()) {
+        out.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes the 12-byte NBD_INFO_EXPORT payload for NBD_OPT_GO / NBD_OPT_INFO.
+pub fn encode_info_export(export_size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12)
+    out.push_u16_be(0) // NBD_INFO_EXPORT
+    out.push_u64_be(export_size)
+    out.push_u16_be(TRANS_FLAG_HAS_FLAGS | TRANS_FLAG_READ_ONLY | TRANS_FLAG_SEND_FLUSH)
+    std.bytes.Bytes.into_vec(move out)
+}

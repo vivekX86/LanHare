@@ -1,0 +1,453 @@
+namespace bshare.win
+
+/// Reads a UTF-8 string into a reusable byte buffer from a C helper returning bytes written (< 0 = error).
+pub fn read_str_from_buf(raw: [u8], n: i32) -> str {
+    if (n <= 0) { return "" }
+    let len = n.to_u64()
+    if (len > raw.len()) { return "" }
+    std.text.from_utf8_slice(raw[0..len]) catch { _ => "" }
+}
+
+pub fn computer_name() -> str needs { bshare.platform.WinNative } {
+    let buf = Vec.filled<u8>(256, 0)
+    let n = bshare.platform.WinNative.get_computer_name(mut buf.items.slice_mut(0, 256))
+    let s = read_str_from_buf(buf, n)
+    if (s.is_empty()) { "LanHare-PC" } else { s }
+}
+
+pub fn adapters_json() -> str needs { bshare.platform.WinNative } {
+    let buf = Vec.filled<u8>(16384, 0)
+    let n = bshare.platform.WinNative.get_adapters_json(mut buf.items.slice_mut(0, 16384))
+    let s = read_str_from_buf(buf, n)
+    if (s.is_empty()) { "[]" } else { s }
+}
+
+pub struct AdapterInfo {
+    pub name: str
+    pub ip: str
+    pub broadcast: str
+    pub mask: str
+}
+
+pub fn list_adapters() -> Vec<AdapterInfo> needs { bshare.platform.WinNative } {
+    let json = adapters_json()
+    let out: Vec<AdapterInfo> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    for _i in 0..64 {
+        let item_opt = try { cur.next_elem()? } catch { _ => break }
+        let .Some(item) = item_opt else { break }
+        let name = try { item.field("name")?.as_str()? } catch { _ => "Adapter" }
+        let ip = try { item.field("ip")?.as_str()? } catch { _ => "" }
+        let bcast = try { item.field("broadcast")?.as_str()? } catch { _ => "255.255.255.255" }
+        let mask = try { item.field("mask")?.as_str()? } catch { _ => "255.255.255.0" }
+        if (!ip.is_empty()) {
+            out.push(AdapterInfo { name, ip, broadcast: bcast, mask })
+        }
+    }
+    move out
+}
+
+pub struct DriveInfo {
+    pub letter: str
+    pub root: str
+    pub label: str
+    pub fs: str
+    pub kind: str
+    pub total_bytes: u64
+    pub free_bytes: u64
+    pub is_vhd: bool
+    pub is_subst: bool
+    pub target: str
+}
+
+pub fn list_system_drives() -> Vec<DriveInfo> needs { bshare.platform.WinNative } {
+    let buf = Vec.filled<u8>(32768, 0)
+    let n = bshare.platform.WinNative.get_system_drives_json(mut buf.items.slice_mut(0, 32768))
+    let json = read_str_from_buf(buf, n)
+    let out: Vec<DriveInfo> = []
+    if (json.is_empty()) { return move out }
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    for _i in 0..32 {
+        let item_opt = try { cur.next_elem()? } catch { _ => break }
+        let .Some(item) = item_opt else { break }
+        let letter = try { item.field("letter")?.as_str()? } catch { _ => "" }
+        if (letter.is_empty()) { continue }
+        let root = try { item.field("root")?.as_str()? } catch { _ => "${letter}\\" }
+        let label = try { item.field("label")?.as_str()? } catch { _ => "" }
+        let fs = try { item.field("fs")?.as_str()? } catch { _ => "" }
+        let kind = try { item.field("kind")?.as_str()? } catch { _ => "Physical" }
+        let total = try { item.field("total_bytes")?.as_u64()? } catch { _ => 0 }
+        let free = try { item.field("free_bytes")?.as_u64()? } catch { _ => 0 }
+        let is_vhd = try { item.field("is_vhd")?.as_bool()? } catch { _ => false }
+        let is_subst = try { item.field("is_subst")?.as_bool()? } catch { _ => false }
+        let target = try { item.field("target")?.as_str()? } catch { _ => "" }
+        if (total == 0 && !is_subst) { continue }
+        out.push(DriveInfo {
+            letter,
+            root,
+            label,
+            fs,
+            kind,
+            total_bytes: total,
+            free_bytes: free,
+            is_vhd,
+            is_subst,
+            target,
+        })
+    }
+    move out
+}
+
+pub fn reg_get(subkey: str, name: str) -> str needs { bshare.platform.WinNative } {
+    let buf = Vec.filled<u8>(2048, 0)
+    let n = bshare.platform.WinNative.reg_read_str(
+        std.bytes.of_str(subkey),
+        std.bytes.of_str(name),
+        mut buf.items.slice_mut(0, 2048),
+    )
+    read_str_from_buf(buf, n)
+}
+
+pub fn reg_get_hklm(subkey: str, name: str) -> str needs { bshare.platform.WinNative } {
+    let buf = Vec.filled<u8>(2048, 0)
+    let n = bshare.platform.WinNative.reg_read_hklm_str(
+        std.bytes.of_str(subkey),
+        std.bytes.of_str(name),
+        mut buf.items.slice_mut(0, 2048),
+    )
+    read_str_from_buf(buf, n)
+}
+
+pub fn reg_set(subkey: str, name: str, val: str) -> bool needs { bshare.platform.WinNative } {
+    if (val.is_empty()) {
+        return bshare.platform.WinNative.reg_delete_val(std.bytes.of_str(subkey), std.bytes.of_str(name)) == 0
+    }
+    bshare.platform.WinNative.reg_write_str(
+        std.bytes.of_str(subkey),
+        std.bytes.of_str(name),
+        std.bytes.of_str(val),
+    ) == 0
+}
+
+pub fn get_data_dir() -> str needs { bshare.platform.WinNative } {
+    let bs = reg_get(bshare.protocol.REG_KEY_BSHARE, "DataDir")
+    if (!bs.is_empty()) { return trim_trailing_sep(bs) }
+    let lh = reg_get(bshare.protocol.REG_KEY_LANHARE, "DataDir")
+    if (!lh.is_empty()) { return trim_trailing_sep(lh) }
+    bshare.protocol.DEFAULT_DATA_DIR
+}
+
+pub fn get_user_data_dir() -> str needs { bshare.platform.WinNative } {
+    let buf = Vec.filled<u8>(1024, 0)
+    let n = bshare.platform.WinNative.get_user_data_dir(mut buf.items.slice_mut(0, 1024))
+    let s = read_str_from_buf(buf, n)
+    if (!s.is_empty()) { trim_trailing_sep(s) } else { get_data_dir() }
+}
+
+pub fn set_data_dir(raw_path: str) -> bool needs { bshare.platform.WinNative } {
+    let clean = trim_trailing_sep(raw_path.trim())
+    if (clean.is_empty()) { return false }
+    let _ = bshare.platform.WinNative.mkdir_all(std.bytes.of_str(clean))
+    reg_set(bshare.protocol.REG_KEY_BSHARE, "DataDir", clean)
+}
+
+pub fn trim_trailing_sep(p: str) -> str {
+    let end = p.len()
+    while (end > 3 && (p.byte(end - 1) == '\\' || p.byte(end - 1) == '/')) {
+        end -= 1
+    }
+    p[0..end].clone()
+}
+
+pub fn join_win(base: str, child: str) -> str {
+    let b = trim_trailing_sep(base)
+    if (b.is_empty()) { return child.clone() }
+    if (b.ends_with("\\") || b.ends_with("/")) {
+        return "${b}${child}"
+    }
+    "${b}\\${child}"
+}
+
+pub fn is_dir(path: str) -> bool needs { bshare.platform.WinNative } {
+    bshare.platform.WinNative.is_dir(std.bytes.of_str(path)) != 0
+}
+
+pub fn is_file(path: str) -> bool needs { bshare.platform.WinNative } {
+    bshare.platform.WinNative.is_file(std.bytes.of_str(path)) != 0
+}
+
+pub fn is_reparse(path: str) -> bool needs { bshare.platform.WinNative } {
+    bshare.platform.WinNative.is_reparse(std.bytes.of_str(path)) != 0
+}
+
+pub fn mkdir_all(path: str) -> bool needs { bshare.platform.WinNative } {
+    bshare.platform.WinNative.mkdir_all(std.bytes.of_str(path)) == 0
+}
+
+pub fn read_file_bytes(path: str) -> Vec<u8> needs { bshare.platform.WinNative } {
+    let h = bshare.platform.WinNative.open_file_ro(std.bytes.of_str(path))
+    if (h == 0) { return [] }
+    let sz = bshare.platform.WinNative.file_size(h)
+    if (sz == 0 || sz > 32_000_000) {
+        let _ = bshare.platform.WinNative.file_close(h)
+        return []
+    }
+    let buf = Vec.filled<u8>(sz, 0)
+    let got = bshare.platform.WinNative.file_read_at(h, 0, mut buf.items.slice_mut(0, sz))
+    let _ = bshare.platform.WinNative.file_close(h)
+    if (got <= 0) { return [] }
+    buf.slice(0, got.to_u64())
+}
+
+pub fn read_file_text(path: str) -> str needs { bshare.platform.WinNative } {
+    let bytes = read_file_bytes(path)
+    if (bytes.is_empty()) { return "" }
+    std.text.from_utf8(bytes) catch { _ => "" }
+}
+
+pub fn write_file_bytes(path: str, data: [u8]) -> bool needs { bshare.platform.WinNative } {
+    let h = bshare.platform.WinNative.open_file_rw(std.bytes.of_str(path), 1)
+    if (h == 0) { return false }
+    let ok = if (data.is_empty()) {
+        true
+    } else {
+        bshare.platform.WinNative.file_write_at(h, 0, data) == data.len().to_i32()
+    }
+    let _ = bshare.platform.WinNative.file_flush(h)
+    let _ = bshare.platform.WinNative.file_close(h)
+    ok
+}
+
+pub fn write_file_text(path: str, content: str) -> bool needs { bshare.platform.WinNative } {
+    write_file_bytes(path, std.bytes.of_str(content))
+}
+
+pub struct DirItem {
+    pub name: str
+    pub is_dir: bool
+    pub is_reparse: bool
+    pub size: u64
+    pub ft_create: u64
+    pub ft_write: u64
+    pub ft_access: u64
+}
+
+pub fn list_dir(path: str) -> Vec<DirItem> needs { bshare.platform.WinNative } {
+    let buf = Vec.filled<u8>(262_144, 0)
+    let n = bshare.platform.WinNative.list_dir_json(std.bytes.of_str(path), mut buf.items.slice_mut(0, 262_144))
+    let json = read_str_from_buf(buf, n)
+    let out: Vec<DirItem> = []
+    if (json.is_empty()) { return move out }
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    for _i in 0..4096 {
+        let item_opt = try { cur.next_elem()? } catch { _ => break }
+        let .Some(item) = item_opt else { break }
+        let name = try { item.field("name")?.as_str()? } catch { _ => "" }
+        if (name.is_empty()) { continue }
+        let is_dir = try { item.field("is_dir")?.as_bool()? } catch { _ => false }
+        let is_rp = try { item.field("is_reparse")?.as_bool()? } catch { _ => false }
+        let size = try { item.field("size")?.as_u64()? } catch { _ => 0 }
+        let ft_c = try { item.field("ft_create")?.as_u64()? } catch { _ => 0 }
+        let ft_w = try { item.field("ft_write")?.as_u64()? } catch { _ => 0 }
+        let ft_a = try { item.field("ft_access")?.as_u64()? } catch { _ => 0 }
+        out.push(DirItem { name, is_dir, is_reparse: is_rp, size, ft_create: ft_c, ft_write: ft_w, ft_access: ft_a })
+    }
+    move out
+}
+
+pub fn pick_folder(title: str) -> str needs { bshare.platform.WinNative } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = bshare.platform.WinNative.pick_folder(std.bytes.of_str(title), mut buf.items.slice_mut(0, 4096))
+    read_str_from_buf(buf, n)
+}
+
+pub fn pick_file(title: str, filter_ext: str) -> str needs { bshare.platform.WinNative } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = bshare.platform.WinNative.pick_file(
+        std.bytes.of_str(title),
+        std.bytes.of_str(filter_ext),
+        mut buf.items.slice_mut(0, 4096),
+    )
+    read_str_from_buf(buf, n)
+}
+
+pub fn pick_file_in_dir(title: str, filter_ext: str, init_dir: str) -> str needs { bshare.platform.WinNative } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = bshare.platform.WinNative.pick_file_in_dir(
+        std.bytes.of_str(title),
+        std.bytes.of_str(filter_ext),
+        std.bytes.of_str(init_dir),
+        mut buf.items.slice_mut(0, 4096),
+    )
+    read_str_from_buf(buf, n)
+}
+
+pub fn copy_to_clipboard(text: str) -> bool needs { bshare.platform.WinNative } {
+    bshare.platform.WinNative.clipboard_set(std.bytes.of_str(text)) == 0
+}
+
+pub fn open_path(target: str) -> bool needs { bshare.platform.WinNative } {
+    bshare.platform.WinNative.open_url_or_path(std.bytes.of_str(target)) == 0
+}
+
+pub fn local_hms() -> str needs { bshare.platform.WinNative } {
+    let buf = Vec.filled<u8>(16, 0)
+    let n = bshare.platform.WinNative.local_time_hms(mut buf.items.slice_mut(0, 16))
+    read_str_from_buf(buf, n)
+}
+
+pub fn now_ms() -> u64 needs { bshare.platform.WinNative } {
+    bshare.platform.WinNative.now_ms()
+}
+
+pub struct HttpsReply {
+    pub status: u32
+    pub body: str
+    pub ok: bool
+}
+
+pub fn https_request(host: str, method: str, path: str, body: str) -> HttpsReply needs { bshare.platform.WinNative } {
+    let status_arr = Vec.filled<u32>(1, 0)
+    let resp_buf = Vec.filled<u8>(65_536, 0)
+    let n = bshare.platform.WinNative.https_req(
+        std.bytes.of_str(host),
+        std.bytes.of_str(method),
+        std.bytes.of_str(path),
+        std.bytes.of_str(body),
+        mut status_arr.items.slice_mut(0, 1),
+        mut resp_buf.items.slice_mut(0, 65_536),
+    )
+    if (n < 0) {
+        return HttpsReply { status: status_arr[0], body: "", ok: false }
+    }
+    HttpsReply {
+        status: status_arr[0],
+        body: read_str_from_buf(resp_buf, n),
+        ok: true,
+    }
+}
+
+/// Creates a single-use burn-after-reading invite code on pwpush.com (v2 then v1 fallback).
+pub fn pwpush_create(ip: str, expire_seconds: u64) -> Option<str> needs { bshare.platform.WinNative } {
+    let esc = bshare.protocol.json_escape(ip)
+    let v2_body = "{\"push\":{\"payload\":\"${esc}\",\"expire_after_views\":1,\"expire_after_duration\":${expire_seconds},\"retrieval_step\":false}}"
+    let r2 = https_request("pwpush.com", "POST", "/api/v2/pushes", v2_body)
+    if (r2.ok && r2.status >= 200 && r2.status < 300) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(r2.body))
+        let tok = try { cur.field("url_token")?.as_str()? } catch { _ => "" }
+        if (!tok.is_empty()) { return .Some(tok) }
+    }
+    let v1_body = "{\"password\":{\"payload\":\"${esc}\",\"expire_after_views\":1,\"expire_after_days\":1,\"retrieval_step\":false}}"
+    let r1 = https_request("pwpush.com", "POST", "/p.json", v1_body)
+    if (r1.ok && r1.status >= 200 && r1.status < 300) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(r1.body))
+        let tok = try { cur.field("url_token")?.as_str()? } catch { _ => "" }
+        if (!tok.is_empty()) { return .Some(tok) }
+    }
+    .None
+}
+
+/// Resolves (and consumes) a pwpush.com invite code back to the host IP.
+pub fn pwpush_fetch(code: str) -> Option<str> needs { bshare.platform.WinNative } {
+    let clean = code.trim()
+    if (clean.is_empty()) { return .None }
+    let r2 = https_request("pwpush.com", "GET", "/api/v2/pushes/${clean}", "")
+    if (r2.ok && r2.status >= 200 && r2.status < 300) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(r2.body))
+        let p = try { cur.field("payload")?.as_str()? } catch { _ => "" }
+        if (!p.is_empty()) { return .Some(p) }
+    }
+    let r1 = https_request("pwpush.com", "GET", "/p/${clean}.json", "")
+    if (r1.ok && r1.status >= 200 && r1.status < 300) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(r1.body))
+        let p = try { cur.field("payload")?.as_str()? } catch { _ => "" }
+        if (!p.is_empty()) { return .Some(p) }
+    }
+    .None
+}
+
+pub fn pick_free_drive_letter(preferred: str) -> str needs { bshare.platform.WinNative } {
+    let used = bshare.platform.WinNative.get_logical_drives_mask()
+    let p = bshare.protocol.ascii_upper(preferred.trim())
+    if (p.len() >= 1) {
+        let ch = p.byte(0)
+        if (ch >= 'D' && ch <= 'Z') {
+            let bit = 1 << (ch - 'A').to_u32()
+            if ((used & bit) == 0) {
+                let s = std.bytes.Bytes.with_capacity(2)
+                s.push_byte(ch)
+                s.push_byte(':')
+                return s.to_str() catch { _ => "G:" }
+            }
+        }
+    }
+    if ((used & (1 << 6)) == 0) { return "G:" }
+    let letters = "HIJKLMNOPQRSTUVWXYZDEF"
+    for i in 0..letters.len() {
+        let ch = letters.byte(i)
+        let bit = 1 << (ch - 'A').to_u32()
+        if ((used & bit) == 0) {
+            let s = std.bytes.Bytes.with_capacity(2)
+            s.push_byte(ch)
+            s.push_byte(':')
+            return s.to_str() catch { _ => "G:" }
+        }
+    }
+    "G:"
+}
+
+pub fn send_line(sock: u64, line: str) -> bool needs { bshare.platform.WinNative } {
+    if (sock == 0) { return false }
+    let msg = "${line}\n"
+    let raw = std.bytes.of_str(msg)
+    bshare.platform.WinNative.tcp_send(sock, raw) == raw.len().to_i32()
+}
+
+pub enum RecvLine {
+    Line { text: str }
+    Timeout
+    Closed
+}
+
+pub fn recv_line_poll(sock: u64, timeout_ms: i32) -> RecvLine needs { bshare.platform.WinNative } {
+    if (sock == 0) { return .Closed }
+    let out = std.bytes.Bytes.with_capacity(256)
+    let one = Vec.filled<u8>(1, 0)
+    while (out.len() < 4_194_304) {
+        let to = if (out.is_empty()) { timeout_ms } else { 5_000 }
+        let r = bshare.platform.WinNative.tcp_recv(sock, mut one.items.slice_mut(0, 1), to)
+        if (r == -2) {
+            if (out.is_empty()) { return .Timeout }
+            return .Closed
+        }
+        if (r <= 0) {
+            return .Closed
+        }
+        let ch = one[0]
+        if (ch == '\n') {
+            return .Line { text: out.to_str() catch { _ => "" } }
+        }
+        if (ch != '\r') {
+            out.push_byte(ch)
+        }
+    }
+    .Line { text: out.to_str() catch { _ => "" } }
+}
+
+pub fn recv_line(sock: u64, timeout_ms: i32) -> Option<str> needs { bshare.platform.WinNative } {
+    match recv_line_poll(sock, timeout_ms) {
+        .Line { text } => .Some(text)
+        _ => .None
+    }
+}
+
+pub fn recv_exact(sock: u64, mut dst: [u8], timeout_ms: i32) -> bool needs { bshare.platform.WinNative } {
+    let pos: u64 = 0
+    let end = dst.len()
+    while (pos < end) {
+        let r = bshare.platform.WinNative.tcp_recv(sock, mut dst[pos..end], timeout_ms)
+        if (r <= 0) { return false }
+        pos += r.to_u64()
+    }
+    true
+}

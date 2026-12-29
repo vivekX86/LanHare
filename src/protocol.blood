@@ -1,0 +1,416 @@
+namespace bshare.protocol
+
+pub const CONTROL_PORT: u16 = 9000
+pub const DISCOVERY_PORT: u16 = 9001
+pub const NBD_PORT: u16 = 10809
+pub const ISCSI_PORT: u16 = 3260
+pub const BSHARE_VERSION: str = "0.1.0"
+pub const LANHARE_COMPAT_VERSION: str = "1.0.12"
+pub const ISCSI_TARGET_IQN: str = "iqn.2026-11.lanhare:disk"
+pub const DEFAULT_DATA_DIR: str = "C:\\Program Files (x86)\\LanHare_Data"
+pub const REG_KEY_BSHARE: str = "Software\\BShare"
+pub const REG_KEY_LANHARE: str = "Software\\LanHare"
+
+/// Checks whether `s` is a valid dotted-quad IPv4 address (optionally with `:port`).
+pub fn is_valid_ipv4(raw: str) -> bool {
+    let s = raw.trim()
+    if (s.is_empty()) { return false }
+    if (s == "localhost") { return true }
+    let host = strip_port(s)
+    match parse_ipv4_u32(host) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+pub fn strip_port(raw: str) -> str {
+    let s = raw.trim()
+    if (s.contains(":")) {
+        let parts = s.split(":")
+        if (parts.len() > 0) {
+            return parts[0].trim()
+        }
+    }
+    s
+}
+
+/// Parses a dotted-quad IPv4 string into a big-endian host-order u32, or `.None`.
+pub fn parse_ipv4_u32(ip: str) -> Option<u32> {
+    let s = ip.trim()
+    let parts = s.split(".")
+    if (parts.len() != 4) { return .None }
+    let acc: u32 = 0
+    for i in 0..4 {
+        let p = parts[i]
+        if (p.is_empty() || p.len() > 3) { return .None }
+        let val = std.num.parse_u64(p) catch { _ => return .None }
+        if (val > 255) { return .None }
+        acc = (acc << 8) | val.to_u32()
+    }
+    .Some(acc)
+}
+
+pub fn format_ipv4_u32(num: u32) -> str {
+    let a = (num >> 24) & 255
+    let b = (num >> 16) & 255
+    let c = (num >> 8) & 255
+    let d = num & 255
+    "${a}.${b}.${c}.${d}"
+}
+
+/// Encodes an IPv4 address into LanHare's offline lowercase Base36 LAN room code.
+pub fn encode_lan_code(ip: str) -> Option<str> {
+    let clean = strip_port(ip)
+    let .Some(num) = parse_ipv4_u32(clean) else { return .None }
+    if (num == 0) { return .None }
+    .Some(to_base36(num.to_u64()))
+}
+
+/// Decodes a LanHare offline Base36 LAN room code (5-7 alphanumeric chars) back to IPv4.
+pub fn decode_lan_code(code: str) -> Option<str> {
+    let clean = ascii_lower(code.trim())
+    if (clean.len() < 5 || clean.len() > 7) { return .None }
+    let val: u64 = 0
+    for i in 0..clean.len() {
+        let ch = clean.byte(i)
+        let digit: u64 = 0
+        if (ch >= '0' && ch <= '9') {
+            digit = (ch - '0').to_u64()
+        } else if (ch >= 'a' && ch <= 'z') {
+            digit = (ch - 'a').to_u64() + 10
+        } else {
+            return .None
+        }
+        val = val * 36 + digit
+    }
+    if (val == 0 || val > 0xFFFF_FFFF) { return .None }
+    let num = val.to_u32()
+    if (((num >> 24) & 255) == 0) { return .None }
+    .Some(format_ipv4_u32(num))
+}
+
+priv fn to_base36(n: u64) -> str {
+    if (n == 0) { return "0" }
+    let alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let rev = std.bytes.Bytes.new()
+    let cur = n
+    while (cur > 0) {
+        let rem = cur % 36
+        rev.push_byte(alphabet.byte(rem))
+        cur = cur / 36
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let raw = rev.view_of()
+    let i = raw.len()
+    while (i > 0) {
+        i -= 1
+        out.push_byte(raw[i])
+    }
+    out.to_str() catch { _ => "0" }
+}
+
+/// Formats a LanHare-compatible HELLO handshake line.
+pub fn format_hello(hostname: str, mount_letter: str) -> str {
+    let host = if (hostname.trim().is_empty()) { "LanHare-Client" } else { hostname.trim() }
+    let ltr = if (mount_letter.trim().is_empty()) { "G:" } else { mount_letter.trim() }
+    "HELLO|${host}|${ltr}|${LANHARE_COMPAT_VERSION}"
+}
+
+@derive(Eq)
+pub struct HelloInfo {
+    pub hostname: str
+    pub mount_letter: str
+    pub version: str
+}
+
+/// Parses a `HELLO|<hostname>|<letter>[|<version>]` line.
+pub fn parse_hello(line: str) -> Option<HelloInfo> {
+    if (!line.starts_with("HELLO|")) { return .None }
+    let parts = line.split("|")
+    if (parts.len() < 2) { return .None }
+    let host = if (parts.len() >= 2 && !parts[1].trim().is_empty()) { parts[1].trim() } else { "Client-PC" }
+    let ltr = if (parts.len() >= 3 && !parts[2].trim().is_empty()) { parts[2].trim() } else { "G:" }
+    let ver = if (parts.len() >= 4) { parts[3].trim() } else { "" }
+    .Some(HelloInfo { hostname: host, mount_letter: ltr, version: ver })
+}
+
+@derive(Eq)
+pub enum ControlMsg {
+    Hello { info: HelloInfo }
+    Welcome { json: str }
+    Ping
+    Pong
+    Bye
+    HostStop
+    Kick
+    GetAppUpdate
+    Unknown { raw: str }
+}
+
+pub fn parse_control_line(raw: str) -> ControlMsg {
+    let line = raw.trim()
+    if (line == "PING") { return .Ping }
+    if (line == "PONG") { return .Pong }
+    if (line == "BYE") { return .Bye }
+    if (line == "HOST_STOP") { return .HostStop }
+    if (line == "KICK") { return .Kick }
+    if (line == "GET_APP_UPDATE") { return .GetAppUpdate }
+    if (line.starts_with("HELLO|")) {
+        match parse_hello(line) {
+            .Some(info) => return .Hello { info }
+            .None => return .Unknown { raw: line }
+        }
+    }
+    if (line.starts_with("WELCOME_JSON ")) {
+        return .Welcome { json: line[13..line.len()].clone() }
+    }
+    .Unknown { raw: line }
+}
+
+/// Escapes a UTF-8 string for safe inclusion inside a JSON string literal (without outer quotes).
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let raw = std.bytes.of_str(s)
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if (c == '"') { out.push_str("\\\"") }
+        else if (c == '\\') { out.push_str("\\\\") }
+        else if (c == '\n') { out.push_str("\\n") }
+        else if (c == '\r') {}
+        else if (c == '\t') { out.push_str("\\t") }
+        else if (c < 0x20) { out.push_byte(' ') }
+        else { out.push_byte(c) }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Sanitizes an IP or host key for safe filesystem directory naming.
+pub fn sanitize_host_key(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_'
+        if (ok) { out.push_byte(c) } else { out.push_byte('_') }
+    }
+    if (out.is_empty()) { return "default_host" }
+    out.to_str() catch { _ => "default_host" }
+}
+
+/// Formats bytes into a concise human-readable string (e.g. `42.5 GB`, `18.3 MB`, `512 KB`).
+pub fn format_bytes(bytes: u64) -> str {
+    if (bytes == 0) { return "0 B" }
+    if (bytes >= 1_073_741_824) {
+        let tenths = (bytes * 10) / 1_073_741_824
+        return "${tenths / 10}.${tenths % 10} GB"
+    }
+    if (bytes >= 1_048_576) {
+        let tenths = (bytes * 10) / 1_048_576
+        return "${tenths / 10}.${tenths % 10} MB"
+    }
+    if (bytes >= 1024) {
+        let kb = bytes / 1024
+        return "${kb} KB"
+    }
+    "${bytes} B"
+}
+
+/// Formats bytes/sec throughput into `MB/s` or `KB/s`.
+pub fn format_rate(bytes_per_sec: u64) -> str {
+    if (bytes_per_sec >= 1_048_576) {
+        let tenths = (bytes_per_sec * 10) / 1_048_576
+        return "${tenths / 10}.${tenths % 10} MB/s"
+    }
+    if (bytes_per_sec >= 1024) {
+        return "${bytes_per_sec / 1024} KB/s"
+    }
+    "${bytes_per_sec} B/s"
+}
+
+/// Standard lowercase ASCII conversion for protocol identifiers and paths.
+pub fn ascii_lower(s: str) -> str from {} {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'A' && c <= 'Z') {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+pub fn ascii_upper(s: str) -> str from {} {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'a' && c <= 'z') {
+            out.push_byte(c - 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+pub fn equals_ci(a: str, b: str) -> bool {
+    if (a.len() != b.len()) { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if (ca >= 'A' && ca <= 'Z') { ca + 32 } else { ca }
+        let lb = if (cb >= 'A' && cb <= 'Z') { cb + 32 } else { cb }
+        if (la != lb) { return false }
+    }
+    true
+}
+
+/// Base64 encoder (RFC 4648) used for LanHare manifest bundle compatibility.
+pub fn base64_encode(input: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(((input.len() + 2) / 3) * 4)
+    let i: u64 = 0
+    while (i + 2 < input.len()) {
+        let n = (input[i].to_u32() << 16) | (input[i + 1].to_u32() << 8) | input[i + 2].to_u32()
+        out.push_byte(alpha.byte(((n >> 18) & 63).to_u64()))
+        out.push_byte(alpha.byte(((n >> 12) & 63).to_u64()))
+        out.push_byte(alpha.byte(((n >> 6) & 63).to_u64()))
+        out.push_byte(alpha.byte((n & 63).to_u64()))
+        i += 3
+    }
+    if (i < input.len()) {
+        let n = input[i].to_u32() << 16
+        if (i + 1 < input.len()) {
+            n = n | (input[i + 1].to_u32() << 8)
+        }
+        out.push_byte(alpha.byte(((n >> 18) & 63).to_u64()))
+        out.push_byte(alpha.byte(((n >> 12) & 63).to_u64()))
+        if (i + 1 < input.len()) {
+            out.push_byte(alpha.byte(((n >> 6) & 63).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        out.push_byte('=')
+    }
+    out.to_str() catch { _ => "" }
+}
+
+priv fn b64_val(c: u8) -> i32 {
+    if (c >= 'A' && c <= 'Z') { return (c - 'A').to_i32() }
+    if (c >= 'a' && c <= 'z') { return (c - 'a').to_i32() + 26 }
+    if (c >= '0' && c <= '9') { return (c - '0').to_i32() + 52 }
+    if (c == '+') { return 62 }
+    if (c == '/') { return 63 }
+    -1
+}
+
+/// Base64 decoder (RFC 4648).
+pub fn base64_decode(encoded: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity((encoded.len() * 3) / 4 + 4)
+    let val: u32 = 0
+    let bits: i32 = -8
+    for i in 0..encoded.len() {
+        let c = encoded.byte(i)
+        if (c == '=') { break }
+        let d = b64_val(c)
+        if (d < 0) { continue }
+        val = (val << 6) | d.to_u32()
+        bits += 6
+        if (bits >= 0) {
+            out.push_byte(((val >> bits.to_u32()) & 0xFF).to_u8())
+            bits -= 8
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// URL-encodes a query string component for Steam Store searches.
+pub fn url_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2 + 4)
+    for i in 0..raw.len() {
+        let c = raw[i]
+        let safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if (safe) {
+            out.push_byte(c)
+        } else if (c == ' ') {
+            out.push_str("%20")
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte(((c >> 4) & 0x0F).to_u64()))
+            out.push_byte(hex.byte((c & 0x0F).to_u64()))
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Normalizes user drive-letter input (`"s"`, `"S:"`, `"v:\\"`) into `"S:"` (D:..Z: only).
+pub fn normalize_drive_letter(raw: str) -> Option<str> from {} {
+    let s = raw.trim()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c == ' ' || c == '\t' || c == ':' || c == '\\' || c == '/') { continue }
+        let up = if (c >= 'a' && c <= 'z') { c - 32 } else { c }
+        if (up >= 'D' && up <= 'Z') {
+            let b = std.bytes.Bytes.with_capacity(2)
+            b.push_byte(up)
+            b.push_byte(':')
+            return .Some(b.to_str() catch { _ => "G:" })
+        }
+        return .None
+    }
+    .None
+}
+
+/// Returns all free Windows drive letters from `D:` to `Z:` given a `GetLogicalDrives()` bitmask.
+pub fn compute_free_letters(used_mask: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let letters = "DEFGHIJKLMNOPQRSTUVWXYZ"
+    for i in 0..letters.len() {
+        let ch = letters.byte(i)
+        let bit: u32 = 1 << (ch - 'A').to_u32()
+        if ((used_mask & bit) == 0) {
+            let b = std.bytes.Bytes.with_capacity(2)
+            b.push_byte(ch)
+            b.push_byte(':')
+            out.push(b.to_str() catch { _ => "G:" })
+        }
+    }
+    move out
+}
+
+/// Steps to the next or previous free drive letter in `free_letters`.
+pub fn step_drive_letter(current: str, free_letters: [str], forward: bool) -> str {
+    if (free_letters.is_empty()) {
+        return normalize_drive_letter(current) ?? "G:"
+    }
+    let norm = normalize_drive_letter(current) ?? ""
+    for i in 0..free_letters.len() {
+        if (free_letters[i] == norm) {
+            let next_i = if (forward) {
+                (i + 1) % free_letters.len()
+            } else if (i == 0) {
+                free_letters.len() - 1
+            } else {
+                i - 1
+            }
+            return free_letters[next_i].clone()
+        }
+    }
+    free_letters[0].clone()
+}
+
+/// Validates and converts a VHDX size input (in MB or GB) into megabytes for DiskPart.
+pub fn compute_vhdx_size_mb(amount: u64, is_mb: bool) -> Result<u64, str> {
+    if (is_mb) {
+        if (amount < 64 || amount > 4_194_304) {
+            return .Err("MB size must be between 64 MB and 4,194,304 MB (4 TB).")
+        }
+        return .Ok(amount)
+    }
+    if (amount < 1 || amount > 4096) {
+        return .Err("GB size must be between 1 GB and 4,096 GB (4 TB).")
+    }
+    .Ok(amount * 1024)
+}

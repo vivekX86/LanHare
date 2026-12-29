@@ -1,0 +1,913 @@
+namespace bshare.library
+
+pub struct SteamLocation {
+    pub found: bool
+    pub library_subpath: str
+    pub library_root: str
+    pub steamapps_dir: str
+}
+
+/// Strictly locates SteamLibrary/steamapps inside `target_dir` (never leaks C:\Program Files Steam).
+pub fn find_steam_library(target_dir: str) -> SteamLocation needs { bshare.platform.WinNative } {
+    let base = bshare.win.trim_trailing_sep(target_dir)
+    if (base.is_empty()) {
+        return SteamLocation { found: false, library_subpath: "", library_root: "", steamapps_dir: "" }
+    }
+    let c1 = "${base}\\SteamLibrary\\steamapps"
+    if (bshare.win.is_dir(c1)) {
+        return SteamLocation { found: true, library_subpath: "SteamLibrary", library_root: "${base}\\SteamLibrary", steamapps_dir: c1 }
+    }
+    let c2 = "${base}\\steamapps"
+    if (bshare.win.is_dir(c2)) {
+        return SteamLocation { found: true, library_subpath: "", library_root: base, steamapps_dir: c2 }
+    }
+    let c3 = "${base}\\Steam\\steamapps"
+    if (bshare.win.is_dir(c3)) {
+        return SteamLocation { found: true, library_subpath: "Steam", library_root: "${base}\\Steam", steamapps_dir: c3 }
+    }
+    let items = bshare.win.list_dir(base)
+    for i in 0..items.len() {
+        let nm = bshare.protocol.ascii_lower(items[i].name)
+        if (!items[i].is_dir && nm.starts_with("appmanifest_") && nm.ends_with(".acf")) {
+            return SteamLocation { found: true, library_subpath: "", library_root: base.clone(), steamapps_dir: base }
+        }
+    }
+    SteamLocation { found: false, library_subpath: "", library_root: "", steamapps_dir: "" }
+}
+
+pub struct DetectedSteamDir {
+    pub label: str
+    pub library_root: str
+    pub steamapps_dir: str
+    pub common_dir: str
+    pub game_count: u64 = 0
+    pub is_default: bool = false
+}
+
+priv fn push_unique_str_ci(mut list: Vec<str>, raw: str) {
+    let clean = bshare.steam.unescape_vdf_path(raw)
+    if (clean.is_empty()) { return }
+    for i in 0..list.len() {
+        if (bshare.protocol.equals_ci(list[i], clean)) { return }
+    }
+    list.push(clean)
+}
+
+priv fn make_steam_dir_label(library_root: str, is_default: bool) -> str {
+    let drive_tag = if (library_root.len() >= 2 && library_root.byte(1) == ':') {
+        bshare.protocol.ascii_upper(library_root[0..2].clone())
+    } else {
+        ""
+    }
+    let low = bshare.protocol.ascii_lower(library_root)
+    let base = if (is_default || low.ends_with("\\steam")) {
+        "Steam"
+    } else if (low.ends_with("\\steamlibrary")) {
+        "SteamLibrary"
+    } else {
+        let nm = leaf_name(library_root)
+        if (nm.is_empty()) { "Steam" } else { nm }
+    }
+    if (drive_tag.is_empty()) { base } else { "${base} (${drive_tag})" }
+}
+
+priv fn leaf_name(path: str) -> str {
+    let clean = bshare.win.trim_trailing_sep(path)
+    let i = clean.len()
+    while (i > 0) {
+        i -= 1
+        let c = clean.byte(i)
+        if (c == '\\' || c == '/') {
+            return clean[(i + 1)..clean.len()].clone()
+        }
+    }
+    clean
+}
+
+priv fn count_steam_manifests(steamapps_dir: str) -> u64 needs { bshare.platform.WinNative } {
+    if (!bshare.win.is_dir(steamapps_dir)) { return 0 }
+    let items = bshare.win.list_dir(steamapps_dir)
+    let count: u64 = 0
+    for i in 0..items.len() {
+        let low = bshare.protocol.ascii_lower(items[i].name)
+        if (!items[i].is_dir && low.starts_with("appmanifest_") && low.ends_with(".acf")) {
+            let txt = bshare.win.read_file_text(bshare.win.join_win(steamapps_dir, items[i].name))
+            if (bshare.steam.parse_appmanifest(txt) is .Some(g)) {
+                if (bshare.steam.is_steam_redistributable(g.appid, g.name)) { continue }
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// Auto-detects the local Steam installation and all Steam library/steamapps/common folders.
+pub fn detect_steam_dirs(drives: [bshare.win.DriveInfo]) -> Vec<DetectedSteamDir> needs { bshare.platform.WinNative } {
+    let primary_cands: Vec<str> = []
+    let hkcu_path = bshare.win.reg_get("Software\\Valve\\Steam", "SteamPath")
+    if (!hkcu_path.is_empty()) { push_unique_str_ci(mut primary_cands, hkcu_path) }
+    let hkcu_exe = bshare.win.reg_get("Software\\Valve\\Steam", "SteamExe")
+    if (!hkcu_exe.is_empty()) {
+        let exe_dir = parent_dir(bshare.steam.unescape_vdf_path(hkcu_exe))
+        if (!exe_dir.is_empty()) { push_unique_str_ci(mut primary_cands, exe_dir) }
+    }
+    let hklm_wow = bshare.win.reg_get_hklm("SOFTWARE\\WOW6432Node\\Valve\\Steam", "InstallPath")
+    if (!hklm_wow.is_empty()) { push_unique_str_ci(mut primary_cands, hklm_wow) }
+    let hklm_64 = bshare.win.reg_get_hklm("SOFTWARE\\Valve\\Steam", "InstallPath")
+    if (!hklm_64.is_empty()) { push_unique_str_ci(mut primary_cands, hklm_64) }
+    push_unique_str_ci(mut primary_cands, "C:\\Program Files (x86)\\Steam")
+    push_unique_str_ci(mut primary_cands, "C:\\Program Files\\Steam")
+
+    let all_cands: Vec<str> = []
+    let default_root = ""
+    for i in 0..primary_cands.len() {
+        let pr = primary_cands[i].clone()
+        if (!bshare.win.is_dir(pr)) { continue }
+        if (default_root.is_empty()) {
+            default_root = pr.clone()
+        }
+        push_unique_str_ci(mut all_cands, pr.clone())
+
+        // Parse Steam's libraryfolders.vdf (both modern steamapps/ and config/ locations)
+        let vdf1 = bshare.win.read_file_text(bshare.win.join_win(pr, "steamapps\\libraryfolders.vdf"))
+        if (!vdf1.is_empty()) {
+            let libs1 = bshare.steam.parse_libraryfolders_vdf(vdf1)
+            for j in 0..libs1.len() {
+                push_unique_str_ci(mut all_cands, libs1[j].clone())
+            }
+        }
+        let vdf2 = bshare.win.read_file_text(bshare.win.join_win(pr, "config\\libraryfolders.vdf"))
+        if (!vdf2.is_empty()) {
+            let libs2 = bshare.steam.parse_libraryfolders_vdf(vdf2)
+            for j in 0..libs2.len() {
+                push_unique_str_ci(mut all_cands, libs2[j].clone())
+            }
+        }
+    }
+
+    // Also inspect mounted drives for unregistered SteamLibrary / Steam roots
+    for i in 0..drives.len() {
+        let root = bshare.win.trim_trailing_sep(drives[i].root)
+        if (root.is_empty()) { continue }
+        let lib1 = bshare.win.join_win(root, "SteamLibrary")
+        if (bshare.win.is_dir(lib1)) { push_unique_str_ci(mut all_cands, lib1) }
+        let lib2 = bshare.win.join_win(root, "Steam")
+        if (bshare.win.is_dir(lib2)) { push_unique_str_ci(mut all_cands, lib2) }
+    }
+
+    let out: Vec<DetectedSteamDir> = []
+    let seen_roots: Vec<str> = []
+    for i in 0..all_cands.len() {
+        let cand = all_cands[i].clone()
+        if (!bshare.win.is_dir(cand)) { continue }
+        let loc = find_steam_library(cand)
+        if (!loc.found) { continue }
+        let norm_root = bshare.steam.unescape_vdf_path(loc.library_root)
+        let dup = false
+        for j in 0..seen_roots.len() {
+            if (bshare.protocol.equals_ci(seen_roots[j], norm_root)) {
+                dup = true
+                break
+            }
+        }
+        if (dup) { continue }
+        seen_roots.push(norm_root.clone())
+        let is_def = !default_root.is_empty() && bshare.protocol.equals_ci(norm_root, default_root)
+        let common_dir = bshare.win.join_win(loc.steamapps_dir, "common")
+        let cnt = count_steam_manifests(loc.steamapps_dir)
+        out.push(DetectedSteamDir {
+            label: make_steam_dir_label(norm_root, is_def),
+            library_root: norm_root,
+            steamapps_dir: loc.steamapps_dir,
+            common_dir,
+            game_count: cnt,
+            is_default: is_def,
+        })
+    }
+    move out
+}
+
+pub fn detect_local_steam_exe(double_escape: bool) -> str needs { bshare.platform.WinNative } {
+    let raw = ""
+    let p_exe = bshare.win.reg_get("Software\\Valve\\Steam", "SteamExe")
+    if (!p_exe.is_empty()) {
+        raw = bshare.steam.unescape_vdf_path(p_exe)
+    }
+    if (raw.is_empty()) {
+        let p_dir = bshare.win.reg_get("Software\\Valve\\Steam", "SteamPath")
+        if (!p_dir.is_empty()) {
+            raw = bshare.win.join_win(bshare.steam.unescape_vdf_path(p_dir), "steam.exe")
+        }
+    }
+    if (raw.is_empty()) {
+        let w = bshare.win.reg_get_hklm("SOFTWARE\\WOW6432Node\\Valve\\Steam", "InstallPath")
+        if (!w.is_empty()) {
+            raw = bshare.win.join_win(bshare.steam.unescape_vdf_path(w), "steam.exe")
+        }
+    }
+    if (raw.is_empty()) {
+        let k = bshare.win.reg_get_hklm("SOFTWARE\\Valve\\Steam", "InstallPath")
+        if (!k.is_empty()) {
+            raw = bshare.win.join_win(bshare.steam.unescape_vdf_path(k), "steam.exe")
+        }
+    }
+    if (raw.is_empty()) {
+        if (bshare.win.is_file("C:\\Program Files\\Steam\\steam.exe") && !bshare.win.is_file("C:\\Program Files (x86)\\Steam\\steam.exe")) {
+            raw = "C:\\Program Files\\Steam\\steam.exe"
+        } else {
+            raw = "C:\\Program Files (x86)\\Steam\\steam.exe"
+        }
+    }
+    if (double_escape) { bshare.steam.double_escape_path(raw) } else { raw }
+}
+
+pub fn exe_overrides_path() -> str needs { bshare.platform.WinNative } {
+    bshare.win.join_win(bshare.win.get_data_dir(), "exe_overrides.txt")
+}
+
+pub fn custom_games_path() -> str needs { bshare.platform.WinNative } {
+    bshare.win.join_win(bshare.win.get_data_dir(), "custom_games.json")
+}
+
+pub fn excluded_games_path() -> str needs { bshare.platform.WinNative } {
+    bshare.win.join_win(bshare.win.get_data_dir(), "excluded_games.txt")
+}
+
+pub fn steamcmd_cache_path() -> str needs { bshare.platform.WinNative } {
+    bshare.win.join_win(bshare.win.get_data_dir(), "steamcmd_cache.txt")
+}
+
+priv fn load_kv_into(path: str, mut m: Map<str, str>) needs { bshare.platform.WinNative } {
+    let txt = bshare.win.read_file_text(path)
+    if (txt.is_empty()) { return }
+    let lines = txt.lines()
+    for i in 0..lines.len() {
+        if (bshare.steam.parse_kv_line(lines[i]) is .Some(pair)) {
+            m.insert(pair.key, pair.val)
+        }
+    }
+}
+
+priv fn write_config_bytes(filename: str, data: [u8]) -> bool needs { bshare.platform.WinNative } {
+    let primary_dir = bshare.win.get_data_dir()
+    let _ = bshare.win.mkdir_all(primary_dir)
+    if (bshare.win.write_file_bytes(bshare.win.join_win(primary_dir, filename), data)) {
+        return true
+    }
+    // Non-admin fallback when Program Files (x86)\LanHare_Data is read-only
+    let user_dir = bshare.win.get_user_data_dir()
+    let _ = bshare.win.mkdir_all(user_dir)
+    bshare.win.write_file_bytes(bshare.win.join_win(user_dir, filename), data)
+}
+
+/// Converts `full_exe` to a path relative to `game_dir` when it lives inside `game_dir`.
+pub fn relative_exe_path(game_dir: str, full_exe: str) -> str {
+    let gd = bshare.win.trim_trailing_sep(game_dir.trim())
+    let fe = full_exe.trim()
+    if (gd.is_empty() || fe.is_empty()) { return fe.clone() }
+    let gd_low = bshare.protocol.ascii_lower(gd)
+    let fe_low = bshare.protocol.ascii_lower(fe)
+    if (fe_low.starts_with(gd_low) && fe.len() > gd.len() + 1) {
+        let sep = fe.byte(gd.len())
+        if (sep == '\\' || sep == '/') {
+            return fe[(gd.len() + 1)..fe.len()].clone()
+        }
+    }
+    fe.clone()
+}
+
+pub fn load_steamcmd_cache() -> Map<str, str> needs { bshare.platform.WinNative } {
+    let m: Map<str, str> = Map.new()
+    load_kv_into(steamcmd_cache_path(), mut m)
+    load_kv_into(bshare.win.join_win(bshare.win.get_user_data_dir(), "steamcmd_cache.txt"), mut m)
+    move m
+}
+
+pub fn save_steamcmd_cache(m: Map<str, str>) -> bool needs { bshare.platform.WinNative } {
+    let out = std.bytes.Bytes.new()
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let v = m.lookup(k) ?? ""
+        if (!v.is_empty()) {
+            out.push_str(k)
+            out.push_byte('|')
+            out.push_str(v)
+            out.push_str("\r\n")
+        }
+    }
+    write_config_bytes("steamcmd_cache.txt", out.view_of())
+}
+
+/// Fetches launch metadata from `https://api.steamcmd.net/v1/info/<appid>` and caches the result locally.
+pub fn fetch_steamcmd_exe_for_game(appid: str, game_dir: str) -> Option<str> needs { bshare.platform.WinNative } {
+    if (appid.is_empty()) { return .None }
+    let r = bshare.win.https_request("api.steamcmd.net", "GET", "/v1/info/${appid}", "")
+    if (!r.ok || r.status < 200 || r.status >= 300 || r.body.is_empty()) { return .None }
+    let cache = load_steamcmd_cache()
+    if (bshare.steam.is_steamcmd_non_game(r.body, appid)) {
+        cache.insert(appid.clone(), "__NON_GAME__")
+        let _ = save_steamcmd_cache(cache)
+        return .None
+    }
+    match bshare.steam.extract_steamcmd_launch_exe(r.body, appid) {
+        .Some(exe_rel) => {
+            if (!game_dir.is_empty() && bshare.win.is_dir(game_dir)) {
+                let full = bshare.win.join_win(game_dir, exe_rel)
+                if (!bshare.win.is_file(full)) {
+                    cache.insert(appid.clone(), exe_rel.clone())
+                    let _ = save_steamcmd_cache(cache)
+                    return .Some(exe_rel)
+                }
+            }
+            cache.insert(appid.clone(), exe_rel.clone())
+            let _ = save_steamcmd_cache(cache)
+            .Some(exe_rel)
+        }
+        .None => {
+            cache.insert(appid.clone(), "__NONE__")
+            let _ = save_steamcmd_cache(cache)
+            .None
+        }
+    }
+}
+
+/// Fetches and caches SteamCMD launch executables for Steam games that are not yet cached.
+pub fn refresh_steamcmd_cache(games: [bshare.steam.GameEntry]) -> u64 needs { bshare.platform.WinNative } {
+    let cache = load_steamcmd_cache()
+    let updated: u64 = 0
+    for i in 0..games.len() {
+        let g = games[i]
+        if (!g.is_steam || g.steam_appid.is_empty()) { continue }
+        if (cache.lookup(g.steam_appid) is .Some(_)) { continue }
+        if (fetch_steamcmd_exe_for_game(g.steam_appid, g.folder_path) is .Some(_)) {
+            updated += 1
+        }
+    }
+    updated
+}
+
+pub fn load_exe_overrides() -> Map<str, str> needs { bshare.platform.WinNative } {
+    let m: Map<str, str> = Map.new()
+    load_kv_into(exe_overrides_path(), mut m)
+    load_kv_into(bshare.win.join_win(bshare.win.get_user_data_dir(), "exe_overrides.txt"), mut m)
+    move m
+}
+
+pub fn save_exe_override(appid: str, exe_rel: str) -> bool needs { bshare.platform.WinNative } {
+    let m = load_exe_overrides()
+    m.insert(appid.clone(), exe_rel.clone())
+    let out = std.bytes.Bytes.new()
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let v = m.lookup(k) ?? ""
+        if (!v.is_empty()) {
+            out.push_str(k)
+            out.push_byte('|')
+            out.push_str(v)
+            out.push_str("\r\n")
+        }
+    }
+    write_config_bytes("exe_overrides.txt", out.view_of())
+}
+
+pub fn load_custom_games() -> Vec<bshare.steam.GameEntry> needs { bshare.platform.WinNative } {
+    let txt = bshare.win.read_file_text(custom_games_path())
+    let out: Vec<bshare.steam.GameEntry> = []
+    if (txt.is_empty()) { return move out }
+    let cur = std.json.Cursor.new(std.bytes.of_str(txt))
+    for _i in 0..256 {
+        let item_opt = try { cur.next_elem()? } catch { _ => break }
+        let .Some(item) = item_opt else { break }
+        let appid = try { item.field("appid")?.as_str()? } catch { _ => "" }
+        let name = try { item.field("name")?.as_str()? } catch { _ => "" }
+        let folder = try { item.field("folder")?.as_str()? } catch { _ => "" }
+        let exe_rel = try { item.field("exe_rel")?.as_str()? } catch { _ => "" }
+        let sz = try { item.field("size_bytes")?.as_u64()? } catch { _ => 0 }
+        if (appid.is_empty() || name.is_empty()) { continue }
+        out.push(bshare.steam.GameEntry {
+            appid,
+            steam_appid: "",
+            name,
+            installdir: folder.clone(),
+            size_bytes: sz,
+            size_str: bshare.protocol.format_bytes(sz),
+            folder_path: folder,
+            exe_rel,
+            is_steam: false,
+            is_custom: true,
+            running: false,
+        })
+    }
+    move out
+}
+
+pub fn save_custom_games(games: [bshare.steam.GameEntry]) -> bool needs { bshare.platform.WinNative } {
+    let _ = bshare.win.mkdir_all(bshare.win.get_data_dir())
+    let json = bshare.steam.encode_custom_games_json(games)
+    bshare.win.write_file_text(custom_games_path(), json)
+}
+
+priv fn append_steamapps_games(steamapps_dir: str, overrides: Map<str, str>, steam_cache: Map<str, str>, mut out: Vec<bshare.steam.GameEntry>, mut seen_appids: Vec<str>) needs { bshare.platform.WinNative } {
+    if (!bshare.win.is_dir(steamapps_dir)) { return }
+    let items = bshare.win.list_dir(steamapps_dir)
+    for i in 0..items.len() {
+        let it = items[i]
+        let low = bshare.protocol.ascii_lower(it.name)
+        if (it.is_dir || !low.starts_with("appmanifest_") || !low.ends_with(".acf")) { continue }
+        let full_acf = bshare.win.join_win(steamapps_dir, it.name)
+        let content = bshare.win.read_file_text(full_acf)
+        if (bshare.steam.parse_appmanifest(content) is .Some(g)) {
+            if (bshare.steam.is_steam_redistributable(g.appid, g.name)) { continue }
+            let cached = steam_cache.lookup(g.appid) ?? ""
+            if (cached == "__NON_GAME__") { continue }
+            let dup = false
+            for j in 0..seen_appids.len() {
+                if (seen_appids[j] == g.appid) {
+                    dup = true
+                    break
+                }
+            }
+            if (dup) { continue }
+            seen_appids.push(g.appid.clone())
+            let game_dir = bshare.win.join_win(bshare.win.join_win(steamapps_dir, "common"), g.installdir)
+            let ov = overrides.lookup(g.appid) ?? ""
+            let exe_rel = if (!ov.is_empty()) {
+                ov
+            } else if (!cached.is_empty() && cached != "__NONE__") {
+                cached
+            } else {
+                detect_main_exe(game_dir, 0)
+            }
+            out.push(bshare.steam.GameEntry {
+                appid: g.appid,
+                steam_appid: g.steam_appid,
+                name: g.name,
+                installdir: g.installdir,
+                size_bytes: g.size_bytes,
+                size_str: g.size_str,
+                folder_path: game_dir,
+                exe_rel,
+                is_steam: true,
+                is_custom: false,
+                running: false,
+            })
+        }
+    }
+}
+
+/// Scans Steam games in `target_dir` plus non-Steam game folders and user-added custom games.
+/// Strictly scoped to `target_dir` (never scans C:\Program Files Steam for LAN sharing).
+pub fn scan_all_games(target_dir: str) -> Vec<bshare.steam.GameEntry> needs { bshare.platform.WinNative } {
+    let out: Vec<bshare.steam.GameEntry> = []
+    let seen_appids: Vec<str> = []
+    let overrides = load_exe_overrides()
+    let steam_cache = load_steamcmd_cache()
+
+    if (!target_dir.is_empty() && bshare.win.is_dir(target_dir)) {
+        let loc = find_steam_library(target_dir)
+        if (loc.found) {
+            append_steamapps_games(loc.steamapps_dir, overrides, steam_cache, mut out, mut seen_appids)
+        }
+
+        // Non-Steam game subfolders directly inside `target_dir`
+        let entries = bshare.win.list_dir(target_dir)
+        for i in 0..entries.len() {
+            let e = entries[i]
+            if (!e.is_dir || e.is_reparse || bshare.steam.should_skip_nonsteam_subdir(e.name)) { continue }
+            let sub = bshare.win.join_win(target_dir, e.name)
+            let exe = detect_main_exe(sub, 0)
+            if (exe.is_empty()) { continue }
+            let id = bshare.steam.make_dir_appid(e.name)
+            let ov = overrides.lookup(id) ?? ""
+            let chosen_exe = if (!ov.is_empty()) { ov } else { exe }
+            let sz = folder_bytes_capped(sub, 350)
+            out.push(bshare.steam.GameEntry {
+                appid: id,
+                steam_appid: "",
+                name: e.name.clone(),
+                installdir: e.name.clone(),
+                size_bytes: sz,
+                size_str: bshare.protocol.format_bytes(sz),
+                folder_path: sub,
+                exe_rel: chosen_exe,
+                is_steam: false,
+                is_custom: false,
+                running: false,
+            })
+        }
+    }
+
+    // Always append user-added custom games from custom_games.json
+    let custom = load_custom_games()
+    for i in 0..custom.len() {
+        let cg = custom[i].clone()
+        let ov = overrides.lookup(cg.appid) ?? ""
+        if (!ov.is_empty()) {
+            cg.exe_rel = ov
+        }
+        out.push(move cg)
+    }
+
+    move out
+}
+
+/// Scans games across auto-detected local Steam library folders plus custom games.
+/// Used only by the local Games view when no share folder is selected and not connected as a client.
+pub fn scan_local_steam_games(steam_dirs: [DetectedSteamDir]) -> Vec<bshare.steam.GameEntry> needs { bshare.platform.WinNative } {
+    let out: Vec<bshare.steam.GameEntry> = []
+    let seen_appids: Vec<str> = []
+    let overrides = load_exe_overrides()
+    let steam_cache = load_steamcmd_cache()
+    for i in 0..steam_dirs.len() {
+        append_steamapps_games(steam_dirs[i].steamapps_dir, overrides, steam_cache, mut out, mut seen_appids)
+    }
+    let custom = load_custom_games()
+    for i in 0..custom.len() {
+        let cg = custom[i].clone()
+        let ov = overrides.lookup(cg.appid) ?? ""
+        if (!ov.is_empty()) {
+            cg.exe_rel = ov
+        }
+        out.push(move cg)
+    }
+    move out
+}
+
+pub fn folder_bytes_capped(dir: str, budget: i32) -> u64 needs { bshare.platform.WinNative } {
+    if (budget <= 0) { return 0 }
+    let total: u64 = 0
+    let rem = budget
+    let items = bshare.win.list_dir(dir)
+    for i in 0..items.len() {
+        if (rem <= 0) { break }
+        rem -= 1
+        let it = items[i]
+        if (it.is_reparse) { continue }
+        if (it.is_dir) {
+            total += folder_bytes_capped(bshare.win.join_win(dir, it.name), rem / 2)
+        } else {
+            total += it.size
+        }
+    }
+    total
+}
+
+/// Heuristic EXE detector that ignores uninstallers, crash handlers, and redistributables.
+pub fn detect_main_exe(dir: str, depth: i32) -> str needs { bshare.platform.WinNative } {
+    if (depth > 2 || !bshare.win.is_dir(dir)) { return "" }
+    let items = bshare.win.list_dir(dir)
+    let best = ""
+    let best_sz: u64 = 0
+    for i in 0..items.len() {
+        let it = items[i]
+        if (it.is_dir || it.is_reparse) { continue }
+        let low = bshare.protocol.ascii_lower(it.name)
+        if (!low.ends_with(".exe")) { continue }
+        if (low.contains("unins") || low.contains("crash") || low.contains("unity") ||
+            low.contains("vcredist") || low.contains("dxsetup") || low.contains("setup") ||
+            low.contains("updater") || low.contains("helper") || low.contains("redist") ||
+            low.contains("crs-handler") || low.contains("crs-") || low.contains("bugreport") ||
+            low.contains("errorhandler") || low.contains("crashpad")) {
+            continue
+        }
+        if (it.size > best_sz) {
+            best_sz = it.size
+            best = it.name.clone()
+        }
+    }
+    if (!best.is_empty()) { return best }
+    for i in 0..items.len() {
+        let it = items[i]
+        if (!it.is_dir || it.is_reparse) { continue }
+        let sub_best = detect_main_exe(bshare.win.join_win(dir, it.name), depth + 1)
+        if (!sub_best.is_empty()) {
+            return "${it.name}\\${sub_best}"
+        }
+    }
+    ""
+}
+
+/// Builds a LanHare-compatible `WELCOME_JSON` payload for a host sharing `target_dir`.
+pub fn build_host_bundle_json(target_dir: str, nbd_active: bool) -> str needs { bshare.platform.WinNative } {
+    let loc = find_steam_library(target_dir)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"nbd_active\":")
+    b.push_str(if (nbd_active) { "true" } else { "false" })
+    b.push_str(",\"host_version\":\"")
+    b.push_str(bshare.protocol.LANHARE_COMPAT_VERSION)
+    b.push_str("\",\"bshare_version\":\"")
+    b.push_str(bshare.protocol.BSHARE_VERSION)
+    b.push_str("\",\"host_drive\":\"")
+    b.push_str(bshare.protocol.json_escape(target_dir))
+    b.push_str("\",\"library_subpath\":\"")
+    b.push_str(bshare.protocol.json_escape(loc.library_subpath))
+    b.push_str("\",\"has_steam_lib\":")
+    b.push_str(if (loc.found) { "true" } else { "false" })
+
+    let vdf_b64 = if (loc.found) {
+        let vdf_path = bshare.win.join_win(loc.library_root, "libraryfolder.vdf")
+        let vdf_bytes = bshare.win.read_file_bytes(vdf_path)
+        if (vdf_bytes.is_empty()) { "" } else { bshare.protocol.base64_encode(vdf_bytes) }
+    } else {
+        ""
+    }
+    b.push_str(",\"libraryfolder_vdf_b64\":\"")
+    b.push_str(vdf_b64)
+    b.push_str("\",\"games\":[")
+
+    let games = scan_all_games(target_dir)
+    let first = true
+    for i in 0..games.len() {
+        let g = games[i]
+        if (!first) { b.push_byte(',') }
+        first = false
+        let acf_b64 = if (g.is_steam && loc.found) {
+            let acf_p = bshare.win.join_win(loc.steamapps_dir, "appmanifest_${g.appid}.acf")
+            let raw = bshare.win.read_file_bytes(acf_p)
+            if (raw.is_empty()) { "" } else { bshare.protocol.base64_encode(raw) }
+        } else {
+            ""
+        }
+        b.push_str("{\"appid\":\"")
+        b.push_str(bshare.protocol.json_escape(g.appid))
+        b.push_str("\",\"steam_appid\":\"")
+        b.push_str(bshare.protocol.json_escape(g.steam_appid))
+        b.push_str("\",\"name\":\"")
+        b.push_str(bshare.protocol.json_escape(g.name))
+        b.push_str("\",\"installdir\":\"")
+        b.push_str(bshare.protocol.json_escape(g.installdir))
+        b.push_str("\",\"size_str\":\"")
+        b.push_str(bshare.protocol.json_escape(g.size_str))
+        b.push_str("\",\"exe_rel\":\"")
+        b.push_str(bshare.protocol.json_escape(g.exe_rel))
+        b.push_str("\",\"is_steam\":")
+        b.push_str(if (g.is_steam) { "true" } else { "false" })
+        b.push_str(",\"filename\":\"appmanifest_")
+        b.push_str(bshare.protocol.json_escape(g.appid))
+        b.push_str(".acf\",\"content_b64\":\"")
+        b.push_str(acf_b64)
+        b.push_str("\"}")
+    }
+    b.push_str("]}")
+    b.to_str() catch { _ => "{\"nbd_active\":false,\"games\":[]}" }
+}
+
+/// Parses games received inside a `WELCOME_JSON` payload.
+pub fn parse_bundle_games(bundle_json: str) -> Vec<bshare.steam.GameEntry> {
+    let out: Vec<bshare.steam.GameEntry> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(bundle_json))
+    let arr = try { cur.field("games")? } catch { _ => return move out }
+    for _i in 0..512 {
+        let item_opt = try { arr.next_elem()? } catch { _ => break }
+        let .Some(item) = item_opt else { break }
+        let appid = try { item.field("appid")?.as_str()? } catch { _ => "" }
+        let steam_appid = try { item.field("steam_appid")?.as_str()? } catch { _ => "" }
+        let name = try { item.field("name")?.as_str()? } catch { _ => "" }
+        let installdir = try { item.field("installdir")?.as_str()? } catch { _ => "" }
+        let size_str = try { item.field("size_str")?.as_str()? } catch { _ => "" }
+        let exe_rel = try { item.field("exe_rel")?.as_str()? } catch { _ => "" }
+        let is_steam = try { item.field("is_steam")?.as_bool()? } catch { _ => true }
+        if (!name.is_empty()) {
+            out.push(bshare.steam.GameEntry {
+                appid,
+                steam_appid,
+                name,
+                installdir,
+                size_bytes: 0,
+                size_str,
+                folder_path: "",
+                exe_rel,
+                is_steam,
+                is_custom: false,
+                running: false,
+            })
+        }
+    }
+    move out
+}
+
+pub fn launch_game(g: bshare.steam.GameEntry) -> bool needs { bshare.platform.WinNative } {
+    if (!g.exe_rel.is_empty() && !g.folder_path.is_empty()) {
+        let exe_full = if (g.exe_rel.contains(":\\")) {
+            g.exe_rel
+        } else {
+            bshare.win.join_win(g.folder_path, g.exe_rel)
+        }
+        let work_dir = parent_dir(exe_full)
+        return bshare.platform.WinNative.launch_game_exe(
+            std.bytes.of_str(exe_full),
+            std.bytes.of_str(work_dir),
+            std.bytes.of_str(g.steam_appid),
+        ) == 0
+    }
+    if (g.is_steam && !g.appid.is_empty()) {
+        return bshare.win.open_path("steam://run/${g.appid}")
+    }
+    false
+}
+
+pub fn parent_dir(path: str) -> str {
+    let i = path.len()
+    while (i > 0) {
+        i -= 1
+        let c = path.byte(i)
+        if (c == '\\' || c == '/') {
+            return path[0..i].clone()
+        }
+    }
+    ""
+}
+
+pub fn list_free_letters() -> Vec<str> needs { bshare.platform.WinNative } {
+    let mask = bshare.platform.WinNative.get_logical_drives_mask()
+    bshare.protocol.compute_free_letters(mask)
+}
+
+pub fn map_subst_checked(folder: str, raw_letter: str) -> Result<str, str> needs { bshare.platform.WinNative } {
+    let clean_dir = bshare.win.trim_trailing_sep(folder.trim())
+    if (clean_dir.is_empty() || !bshare.win.is_dir(clean_dir)) {
+        return .Err("Select an existing folder before mapping.")
+    }
+    let .Some(dc) = bshare.protocol.normalize_drive_letter(raw_letter) else {
+        return .Err("Pick a valid drive letter between D: and Z:.")
+    }
+    let rc = bshare.platform.WinNative.map_subst_drive(std.bytes.of_str(dc), std.bytes.of_str(clean_dir))
+    if (rc == 0) {
+        let _ = bshare.platform.WinNative.notify_drive_change(1, std.bytes.of_str("${dc}\\"))
+        return .Ok(dc)
+    }
+    if (rc == -3) { return .Err("Drive ${dc}\\ is already in use. Pick a free letter.") }
+    if (rc == -2) { return .Err("Target folder does not exist.") }
+    if (rc == -1) { return .Err("Invalid drive letter. Use D: through Z:.") }
+    .Err("Windows could not map ${dc}\\ (DefineDosDevice failed).")
+}
+
+pub fn unmap_subst_checked(raw_letter: str) -> Result<str, str> needs { bshare.platform.WinNative } {
+    let .Some(dc) = bshare.protocol.normalize_drive_letter(raw_letter) else {
+        return .Err("Invalid drive letter.")
+    }
+    let rc = bshare.platform.WinNative.unmap_subst_drive(std.bytes.of_str(dc))
+    if (rc == 0) {
+        let _ = bshare.platform.WinNative.notify_drive_change(0, std.bytes.of_str("${dc}\\"))
+        return .Ok(dc)
+    }
+    if (rc == -2) { return .Err("${dc}\\ is not a mapped subst folder drive.") }
+    .Err("Failed to unmap ${dc}\\.")
+}
+
+pub fn create_vhdx(vhd_path: str, size_val: u64, is_mb: bool, label: str, letter: str) -> Result<str, str> needs { bshare.platform.WinNative } {
+    let clean = vhd_path.trim()
+    if (clean.is_empty()) { return .Err("Enter a target .vhdx file path.") }
+    let mb = bshare.protocol.compute_vhdx_size_mb(size_val, is_mb)?
+    let full = if (bshare.protocol.ascii_lower(clean).ends_with(".vhd") || bshare.protocol.ascii_lower(clean).ends_with(".vhdx")) {
+        clean.clone()
+    } else {
+        "${clean}.vhdx"
+    }
+    let lbl = if (label.trim().is_empty()) { "LanHare" } else { label.trim() }
+    let assign_line = match bshare.protocol.normalize_drive_letter(letter) {
+        .Some(dc) => {
+            let mask = bshare.platform.WinNative.get_logical_drives_mask()
+            let ch = dc.byte(0)
+            let bit: u32 = 1 << (ch - 'A').to_u32()
+            if ((mask & bit) != 0) {
+                return .Err("Drive ${dc}\\ is already in use. Pick a free letter.")
+            }
+            let first = dc[0..1].clone()
+            "assign letter=${first}"
+        }
+        .None => "assign"
+    }
+    let script = "create vdisk file=\"${full}\" maximum=${mb} type=expandable\r\nselect vdisk file=\"${full}\"\r\nattach vdisk\r\nconvert gpt\r\ncreate partition primary\r\nformat fs=ntfs quick label=\"${lbl}\"\r\n${assign_line}\r\n"
+    let err_buf = Vec.filled<u8>(4096, 0)
+    let rc = bshare.platform.WinNative.run_diskpart(std.bytes.of_str(script), mut err_buf.items.slice_mut(0, 4096))
+    if (rc != 0) {
+        let msg = bshare.win.read_str_from_buf(err_buf, if (rc < -1) { -(rc + 1) } else { 0 })
+        return .Err(if (msg.is_empty()) { "DiskPart failed (run LanHare as Administrator)." } else { msg })
+    }
+    .Ok(full)
+}
+
+pub fn attach_vhdx(vhd_path: str, letter: str) -> Result<str, str> needs { bshare.platform.WinNative } {
+    let clean = vhd_path.trim()
+    if (clean.is_empty() || !bshare.win.is_file(clean)) {
+        return .Err("Select an existing .vhd or .vhdx file.")
+    }
+    let assign_part = match bshare.protocol.normalize_drive_letter(letter) {
+        .Some(dc) => {
+            let first = dc[0..1].clone()
+            "\r\nselect partition 2\r\nassign letter=${first}"
+        }
+        .None => ""
+    }
+    let script = "select vdisk file=\"${clean}\"\r\nattach vdisk${assign_part}\r\n"
+    let err_buf = Vec.filled<u8>(4096, 0)
+    let rc = bshare.platform.WinNative.run_diskpart(std.bytes.of_str(script), mut err_buf.items.slice_mut(0, 4096))
+    if (rc != 0) {
+        let msg = bshare.win.read_str_from_buf(err_buf, if (rc < -1) { -(rc + 1) } else { 0 })
+        return .Err(if (msg.is_empty()) { "DiskPart attach failed (run LanHare as Administrator)." } else { msg })
+    }
+    .Ok(clean.clone())
+}
+
+/// Prepares the writable client library view with patched `.vdf`/`.acf` files and safe NTFS directory junctions.
+pub fn prepare_client_view(host_key: str, bundle_json: str, backing_root: str) -> str needs { bshare.platform.WinNative } {
+    let key = bshare.protocol.sanitize_host_key(host_key)
+    let data_dir = bshare.win.get_data_dir()
+    let client_dir = bshare.win.join_win(bshare.win.join_win(data_dir, "clients"), key)
+    let _ = bshare.win.mkdir_all(client_dir)
+
+    let cur = std.json.Cursor.new(std.bytes.of_str(bundle_json))
+    let subpath = try { cur.field("library_subpath")?.as_str()? } catch { _ => "" }
+    let has_steam = try { cur.field("has_steam_lib")?.as_bool()? } catch { _ => true }
+
+    let lib_root = if (subpath.is_empty()) { client_dir.clone() } else { bshare.win.join_win(client_dir, subpath) }
+    let steamapps = bshare.win.join_win(lib_root, "steamapps")
+    let common = bshare.win.join_win(steamapps, "common")
+
+    if (has_steam) {
+        let _ = bshare.win.mkdir_all(common)
+        let vdf_b64 = try { cur.field("libraryfolder_vdf_b64")?.as_str()? } catch { _ => "" }
+        let raw_vdf = if (vdf_b64.is_empty()) { "" } else {
+            let vb = bshare.protocol.base64_decode(vdf_b64)
+            std.text.from_utf8(vb) catch { _ => "" }
+        }
+        let patched_vdf = bshare.steam.patch_libraryfolder_vdf(raw_vdf, detect_local_steam_exe(false))
+        let _ = bshare.win.write_file_text(bshare.win.join_win(lib_root, "libraryfolder.vdf"), patched_vdf)
+    }
+
+    let clean_back = bshare.win.trim_trailing_sep(backing_root)
+    let backing_common = if (!clean_back.is_empty()) {
+        let c1 = if (subpath.is_empty()) { "${clean_back}\\steamapps\\common" } else { "${clean_back}\\${subpath}\\steamapps\\common" }
+        if (bshare.win.is_dir(c1)) { c1 }
+        else if (bshare.win.is_dir("${clean_back}\\SteamLibrary\\steamapps\\common")) { "${clean_back}\\SteamLibrary\\steamapps\\common" }
+        else if (bshare.win.is_dir("${clean_back}\\steamapps\\common")) { "${clean_back}\\steamapps\\common" }
+        else { "" }
+    } else {
+        ""
+    }
+
+    let steam_exe_dbl = detect_local_steam_exe(true)
+    if ((try { cur.field("games")? }).ok() is .Some(games_arr)) {
+        let ga = games_arr
+        for _i in 0..512 {
+            let item_opt = try { ga.next_elem()? } catch { _ => break }
+            let .Some(item) = item_opt else { break }
+            let appid = try { item.field("appid")?.as_str()? } catch { _ => "" }
+            let fname = try { item.field("filename")?.as_str()? } catch { _ => "" }
+            let installdir = try { item.field("installdir")?.as_str()? } catch { _ => "" }
+            let acf_b64 = try { item.field("content_b64")?.as_str()? } catch { _ => "" }
+            let is_steam = try { item.field("is_steam")?.as_bool()? } catch { _ => true }
+
+            if (is_steam && !acf_b64.is_empty()) {
+                let target_name = if (!fname.is_empty()) { fname } else { "appmanifest_${appid}.acf" }
+                let dest_acf = bshare.win.join_win(steamapps, target_name)
+                let existing = bshare.win.read_file_text(dest_acf)
+                let hb = bshare.protocol.base64_decode(acf_b64)
+                let host_acf = std.text.from_utf8(hb) catch { _ => "" }
+                if (!host_acf.is_empty()) {
+                    let patched = bshare.steam.patch_appmanifest_acf(host_acf, existing, steam_exe_dbl)
+                    let _ = bshare.win.write_file_text(dest_acf, patched)
+                }
+                if (!installdir.is_empty() && !backing_common.is_empty()) {
+                    let tgt = bshare.win.join_win(backing_common, installdir)
+                    if (bshare.win.is_dir(tgt)) {
+                        let lnk = bshare.win.join_win(common, installdir)
+                        let _ = bshare.platform.WinNative.create_junction(std.bytes.of_str(lnk), std.bytes.of_str(tgt))
+                    }
+                }
+            } else if (!clean_back.is_empty() && !installdir.is_empty()) {
+                let tgt = bshare.win.join_win(clean_back, installdir)
+                if (bshare.win.is_dir(tgt)) {
+                    let lnk = bshare.win.join_win(client_dir, installdir)
+                    let _ = bshare.platform.WinNative.create_junction(std.bytes.of_str(lnk), std.bytes.of_str(tgt))
+                }
+            }
+        }
+    }
+    client_dir
+}
+
+/// Safely removes only NTFS reparse-point junctions under the client view (never touches target game data).
+pub fn cleanup_client_junctions(host_key: str, library_subpath: str) needs { bshare.platform.WinNative } {
+    let key = bshare.protocol.sanitize_host_key(host_key)
+    let data_dir = bshare.win.get_data_dir()
+    let base = bshare.win.join_win(bshare.win.join_win(data_dir, "clients"), key)
+    let lib = if (library_subpath.is_empty()) { base.clone() } else { bshare.win.join_win(base, library_subpath) }
+    remove_reparse_children(bshare.win.join_win(lib, "steamapps\\common"))
+    remove_reparse_children(base)
+}
+
+priv fn remove_reparse_children(dir: str) needs { bshare.platform.WinNative } {
+    if (!bshare.win.is_dir(dir)) { return }
+    let items = bshare.win.list_dir(dir)
+    for i in 0..items.len() {
+        let it = items[i]
+        if (it.is_reparse && !bshare.protocol.equals_ci(it.name, "_backing")) {
+            let full = bshare.win.join_win(dir, it.name)
+            let _ = bshare.platform.WinNative.remove_junction(std.bytes.of_str(full))
+        }
+    }
+}

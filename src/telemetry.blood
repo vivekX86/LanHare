@@ -1,0 +1,94 @@
+namespace bshare.telemetry
+
+pub const SPARKLINE_LEN: u64 = 32
+
+@derive(Copy, Eq)
+pub enum LinkHealth {
+    Offline
+    Healthy
+    Degraded
+    Reconnecting
+}
+
+pub struct Telemetry {
+    pub read_bytes_total: u64 = 0
+    pub write_bytes_total: u64 = 0
+    pub cache_hits: u64 = 0
+    pub cache_misses: u64 = 0
+    pub cow_bytes: u64 = 0
+    pub cow_dirty_sectors: u64 = 0
+    pub rtt_ms: u64 = 0
+    pub current_bps: u64 = 0
+    pub peak_bps: u64 = 0
+    pub active_clients: u64 = 0
+    pub nbd_active: bool = false
+    pub health: LinkHealth = .Offline
+    pub last_sample_ms: u64 = 0
+    pub last_total_bytes: u64 = 0
+    pub samples_kbps: Vec<u64> = []
+}
+
+pub fn Telemetry.new() -> Telemetry {
+    let samples = Vec.filled<u64>(SPARKLINE_LEN, 0)
+    Telemetry { samples_kbps: move samples }
+}
+
+/// Records a periodic throughput snapshot and updates the rolling 32-point sparkline.
+pub fn Telemetry.sample(mut t: Telemetry, now_ms: u64) {
+    let total = t.read_bytes_total + t.write_bytes_total
+    if (t.last_sample_ms == 0 || now_ms <= t.last_sample_ms) {
+        t.last_sample_ms = now_ms
+        t.last_total_bytes = total
+        return
+    }
+    let dt_ms = now_ms - t.last_sample_ms
+    let delta = if (total >= t.last_total_bytes) { total - t.last_total_bytes } else { 0 }
+    let bps = (delta * 1000) / dt_ms
+    t.current_bps = bps
+    if (bps > t.peak_bps) {
+        t.peak_bps = bps
+    }
+    t.last_sample_ms = now_ms
+    t.last_total_bytes = total
+
+    let kbps = bps / 1024
+    if (t.samples_kbps.len() < SPARKLINE_LEN) {
+        t.samples_kbps.push(kbps)
+    } else {
+        for i in 1..t.samples_kbps.len() {
+            t.samples_kbps[i - 1] = t.samples_kbps[i]
+        }
+        let last = t.samples_kbps.len() - 1
+        t.samples_kbps[last] = kbps
+    }
+}
+
+/// Returns cache hit rate as an integer percentage 0..=100.
+pub fn Telemetry.hit_rate_pct(t: Telemetry) -> u64 {
+    let total = t.cache_hits + t.cache_misses
+    if (total == 0) { return 0 }
+    (t.cache_hits * 100) / total
+}
+
+pub fn Telemetry.reset_counters(mut t: Telemetry) {
+    t.read_bytes_total = 0
+    t.write_bytes_total = 0
+    t.cache_hits = 0
+    t.cache_misses = 0
+    t.current_bps = 0
+    t.peak_bps = 0
+    t.last_sample_ms = 0
+    t.last_total_bytes = 0
+    for i in 0..t.samples_kbps.len() {
+        t.samples_kbps[i] = 0
+    }
+}
+
+pub fn LinkHealth.label(h: LinkHealth) -> str {
+    match h {
+        .Offline => "Offline"
+        .Healthy => "Healthy"
+        .Degraded => "Degraded"
+        .Reconnecting => "Reconnecting"
+    }
+}

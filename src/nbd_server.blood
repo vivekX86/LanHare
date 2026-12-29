@@ -1,0 +1,257 @@
+namespace bshare.nbd_srv
+
+pub struct NbdServerHandle {
+    pub stop: std.sync.Atomic<bool>
+    pub bytes_served: std.sync.Atomic<u64>
+    pub requests_served: std.sync.Atomic<u64>
+}
+
+pub fn is_drive_root(p: str) -> bool {
+    let s = p.trim()
+    if (s.len() == 2 && s.byte(1) == ':') { return true }
+    if (s.len() == 3 && s.byte(1) == ':' && (s.byte(2) == '\\' || s.byte(2) == '/')) { return true }
+    false
+}
+
+/// Validates and opens either a raw VHD/VHDX volume or a folder-only virtual exFAT export.
+pub struct ExportBacking {
+    pub is_raw_vhd: bool
+    pub raw_handle: u64
+    pub volume_bytes: u64
+    pub export_size: u64
+    pub mbr_sector: Vec<u8>
+    pub vexfat: bshare.vexfat.VirtualExFat
+    pub status_msg: str
+}
+
+pub fn open_export(bind_ip: str, drive_or_path: str) -> Result<ExportBacking, str> needs { bshare.platform.WinNative } {
+    let target = drive_or_path.trim()
+    if (target.is_empty()) {
+        return .Err("Select a game folder or Virtual Disk (.vhdx) to share.")
+    }
+
+    if (is_drive_root(target)) {
+        let first_ch = target[0..1].clone()
+        let letter = bshare.protocol.ascii_upper(first_ch)
+        let sz_arr = Vec.filled<u64>(1, 0)
+        let err_arr = Vec.filled<i32>(1, 0)
+        let h = bshare.platform.WinNative.open_raw_vhd_volume(
+            std.bytes.of_str(letter),
+            mut sz_arr.items.slice_mut(0, 1),
+            mut err_arr.items.slice_mut(0, 1),
+        )
+        if (h == 0) {
+            let code = err_arr[0]
+            if (code == 2) {
+                return .Err("Select the actual game folder instead of a subst drive letter.")
+            } else if (code == 3) {
+                return .Err("Run LanHare as Administrator or share a specific folder instead of a drive root.")
+            } else if (code == 5) {
+                return .Err("Sharing an entire physical SSD is blocked for privacy. Pick a game folder or a .vhdx disk.")
+            }
+            return .Err("Virtual disk volume unavailable (code ${code}).")
+        }
+        let vbytes = sz_arr[0]
+        let mbr = bshare.nbd.build_synthetic_mbr(vbytes)
+        return .Ok(ExportBacking {
+            is_raw_vhd: true,
+            raw_handle: h,
+            volume_bytes: vbytes,
+            export_size: bshare.nbd.MBR_DATA_OFFSET + vbytes,
+            mbr_sector: move mbr,
+            vexfat: bshare.vexfat.VirtualExFat.empty(),
+            status_msg: "Virtual Disk read-only export on ${bind_ip}:10809",
+        })
+    }
+
+    let vex = bshare.vexfat.build(target, bshare.nbd.MBR_START_LBA.to_u64())?
+    let vbytes = vex.volume_bytes
+    let files = vex.file_count
+    let mbr = bshare.nbd.build_synthetic_mbr(vbytes)
+    .Ok(ExportBacking {
+        is_raw_vhd: false,
+        raw_handle: 0,
+        volume_bytes: vbytes,
+        export_size: bshare.nbd.MBR_DATA_OFFSET + vbytes,
+        mbr_sector: move mbr,
+        vexfat: move vex,
+        status_msg: "Folder Virtual exFAT active on ${bind_ip}:10809 (${files} files)",
+    })
+}
+
+pub fn close_export(backing: ExportBacking) needs { bshare.platform.WinNative } {
+    if (backing.is_raw_vhd && backing.raw_handle != 0) {
+        let _ = bshare.platform.WinNative.file_close(backing.raw_handle)
+    }
+}
+
+pub fn read_export_range(backing: ExportBacking, offset: u64, mut dst: [u8]) -> bool needs { bshare.platform.WinNative } {
+    let pos: u64 = 0
+    while (pos < dst.len()) {
+        let cur = offset + pos
+        let rem = dst.len() - pos
+        if (cur < 512) {
+            let n = std.num.min(rem, 512 - cur)
+            for i in 0..n { dst[pos + i] = backing.mbr_sector[cur + i] }
+            pos += n
+        } else if (cur < bshare.nbd.MBR_DATA_OFFSET) {
+            let n = std.num.min(rem, bshare.nbd.MBR_DATA_OFFSET - cur)
+            for i in 0..n { dst[pos + i] = 0 }
+            pos += n
+        } else {
+            let vol_off = cur - bshare.nbd.MBR_DATA_OFFSET
+            if (backing.is_raw_vhd) {
+                let got = bshare.platform.WinNative.file_read_at(
+                    backing.raw_handle,
+                    vol_off,
+                    mut dst[pos..(pos + rem)],
+                )
+                if (got < 0) { return false }
+                let gu = got.to_u64()
+                for i in gu..rem { dst[pos + i] = 0 }
+                pos += rem
+            } else {
+                if (!backing.vexfat.read_at(vol_off, mut dst[pos..(pos + rem)])) {
+                    return false
+                }
+                pos += rem
+            }
+        }
+    }
+    true
+}
+
+/// Serves one connected NBD client using fixed-newstyle protocol (read-only).
+pub fn serve_client(
+    sock: u64,
+    backing: ExportBacking,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    bytes_served: std.sync.Shared<std.sync.Atomic<u64>>,
+    requests_served: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { bshare.platform.WinNative } {
+    defer {
+        let _ = bshare.platform.WinNative.tcp_shutdown(sock)
+        let _ = bshare.platform.WinNative.tcp_close(sock)
+    }
+    let _ = bshare.platform.WinNative.tcp_tune(sock, 1, 2_097_152)
+
+    // 1. Server greeting
+    let greet = bshare.nbd.encode_server_greeting()
+    if (bshare.platform.WinNative.tcp_send(sock, greet) != greet.len().to_i32()) { return }
+
+    let cflags_buf = Vec.filled<u8>(4, 0)
+    if (!bshare.win.recv_exact(sock, mut cflags_buf.items.slice_mut(0, 4), 10_000)) { return }
+    let client_flags = bshare.nbd.rd_be32(cflags_buf, 0)
+    let trans_flags = bshare.nbd.TRANS_FLAG_HAS_FLAGS | bshare.nbd.TRANS_FLAG_READ_ONLY | bshare.nbd.TRANS_FLAG_SEND_FLUSH
+
+    // 2. Option haggling
+    let go = false
+    let opt_hdr = Vec.filled<u8>(16, 0)
+    while (!stop.with { a => a.load(.Acquire) } && !go) {
+        if (!bshare.win.recv_exact(sock, mut opt_hdr.items.slice_mut(0, 16), 15_000)) { return }
+        let magic = bshare.nbd.rd_be64(opt_hdr, 0)
+        let opt = bshare.nbd.rd_be32(opt_hdr, 8)
+        let dlen = bshare.nbd.rd_be32(opt_hdr, 12)
+        if (magic != bshare.nbd.OPT_MAGIC || dlen > 65_536) { return }
+        if (dlen > 0) {
+            let skip = Vec.filled<u8>(dlen.to_u64(), 0)
+            if (!bshare.win.recv_exact(sock, mut skip.items.slice_mut(0, dlen.to_u64()), 10_000)) { return }
+        }
+        if (opt == bshare.nbd.OPT_EXPORT_NAME) {
+            let reply = std.bytes.Bytes.with_capacity(134)
+            reply.push_u64_be(backing.export_size)
+            reply.push_u16_be(trans_flags)
+            if ((client_flags & 2) == 0) {
+                for _z in 0..124 { reply.push_byte(0) }
+            }
+            let raw = reply.view_of()
+            if (bshare.platform.WinNative.tcp_send(sock, raw) != raw.len().to_i32()) { return }
+            go = true
+        } else if (opt == bshare.nbd.OPT_GO || opt == bshare.nbd.OPT_INFO) {
+            let info = bshare.nbd.encode_info_export(backing.export_size)
+            let rep_info = bshare.nbd.encode_opt_reply(opt, bshare.nbd.REP_INFO, info)
+            let rep_ack = bshare.nbd.encode_opt_reply(opt, bshare.nbd.REP_ACK, [])
+            if (bshare.platform.WinNative.tcp_send(sock, rep_info) != rep_info.len().to_i32()) { return }
+            if (bshare.platform.WinNative.tcp_send(sock, rep_ack) != rep_ack.len().to_i32()) { return }
+            if (opt == bshare.nbd.OPT_GO) { go = true }
+        } else if (opt == bshare.nbd.OPT_ABORT) {
+            let ack = bshare.nbd.encode_opt_reply(opt, bshare.nbd.REP_ACK, [])
+            let _ = bshare.platform.WinNative.tcp_send(sock, ack)
+            return
+        } else {
+            let err_r = bshare.nbd.encode_opt_reply(opt, bshare.nbd.REP_ERR_UNSUP, [])
+            let _ = bshare.platform.WinNative.tcp_send(sock, err_r)
+        }
+    }
+
+    // 3. Transmission phase
+    let req_buf = Vec.filled<u8>(28, 0)
+    let tx_buf: Vec<u8> = []
+    while (!stop.with { a => a.load(.Acquire) }) {
+        let got = bshare.platform.WinNative.tcp_recv(sock, mut req_buf.items.slice_mut(0, 1), 1000)
+        if (got == -2) { continue } // poll stop flag every 1s
+        if (got <= 0) { break }
+        if (!bshare.win.recv_exact(sock, mut req_buf.items.slice_mut(1, 28), 10_000)) { break }
+
+        let .Some(req) = bshare.nbd.parse_request(req_buf) else { break }
+        if (req.magic != bshare.nbd.REQ_MAGIC || req.cmd_type == bshare.nbd.CMD_DISC) { break }
+
+        if (req.cmd_type == bshare.nbd.CMD_WRITE) {
+            // Drain write payload to keep TCP framing intact, then reject read-only
+            let rem = req.length.to_u64()
+            let sink = Vec.filled<u8>(4096, 0)
+            let ok_drain = true
+            while (rem > 0) {
+                let want = std.num.min(rem, 4096)
+                if (!bshare.win.recv_exact(sock, mut sink.items.slice_mut(0, want), 10_000)) {
+                    ok_drain = false
+                    break
+                }
+                rem -= want
+            }
+            if (!ok_drain) { break }
+            let rpl = bshare.nbd.encode_reply_header(bshare.nbd.ERR_EPERM, req.handle)
+            if (bshare.platform.WinNative.tcp_send(sock, rpl) != 16) { break }
+            continue
+        }
+
+        if (req.cmd_type == bshare.nbd.CMD_FLUSH) {
+            let rpl = bshare.nbd.encode_reply_header(0, req.handle)
+            if (bshare.platform.WinNative.tcp_send(sock, rpl) != 16) { break }
+            continue
+        }
+
+        if (req.cmd_type == bshare.nbd.CMD_READ) {
+            let len_u = req.length.to_u64()
+            if (req.length > bshare.nbd.MAX_READ_LEN || req.offset + len_u > backing.export_size) {
+                let rpl = bshare.nbd.encode_reply_header(bshare.nbd.ERR_EINVAL, req.handle)
+                if (bshare.platform.WinNative.tcp_send(sock, rpl) != 16) { break }
+                continue
+            }
+            let total = 16 + len_u
+            if (tx_buf.len() < total) {
+                tx_buf = Vec.filled<u8>(total, 0)
+            }
+            let ok = if (len_u == 0) {
+                true
+            } else {
+                read_export_range(backing, req.offset, mut tx_buf.items.slice_mut(16, total))
+            }
+            if (!ok) {
+                let rpl = bshare.nbd.encode_reply_header(bshare.nbd.ERR_EIO, req.handle)
+                if (bshare.platform.WinNative.tcp_send(sock, rpl) != 16) { break }
+                continue
+            }
+            let hdr = bshare.nbd.encode_reply_header(0, req.handle)
+            for i in 0..16 { tx_buf[i] = hdr[i] }
+            let pkt = tx_buf[0..total]
+            if (bshare.platform.WinNative.tcp_send(sock, pkt) != total.to_i32()) { break }
+            let _ = bytes_served.with { a => a.fetch_add(len_u, .Relaxed) }
+            let _ = requests_served.with { a => a.fetch_add(1, .Relaxed) }
+            continue
+        }
+
+        let rpl = bshare.nbd.encode_reply_header(bshare.nbd.ERR_EINVAL, req.handle)
+        if (bshare.platform.WinNative.tcp_send(sock, rpl) != 16) { break }
+    }
+}

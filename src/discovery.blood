@@ -1,0 +1,94 @@
+namespace bshare.discovery
+
+/// Time after which a silent LAN host is pruned from the auto-discovery list.
+pub const PEER_TTL_MS: u64 = 10_000
+/// Recommended broadcast beacon interval while hosting.
+pub const BEACON_INTERVAL_MS: u64 = 2_000
+
+pub struct DiscoveredPeer {
+    pub name: str
+    pub ip: str
+    pub control_port: u16 = 9000
+    pub nbd_port: u16 = 10809
+    pub drive: str
+    pub game_count: u64 = 0
+    pub nbd_active: bool = false
+    pub version: str
+    pub last_seen_ms: u64 = 0
+}
+
+pub struct BeaconPayload {
+    pub name: str
+    pub ip: str
+    pub control_port: u16 = 9000
+    pub nbd_port: u16 = 10809
+    pub drive: str
+    pub game_count: u64 = 0
+    pub nbd_active: bool = false
+    pub version: str = "0.1.0"
+}
+
+/// Serializes a host's UDP LAN discovery beacon as compact JSON.
+pub fn encode_beacon(b: BeaconPayload) -> str {
+    let n = bshare.protocol.json_escape(b.name)
+    let ip = bshare.protocol.json_escape(b.ip)
+    let drv = bshare.protocol.json_escape(b.drive)
+    let ver = bshare.protocol.json_escape(b.version)
+    let nbd_s = if (b.nbd_active) { "true" } else { "false" }
+    "{\"app\":\"bshare\",\"ver\":\"${ver}\",\"name\":\"${n}\",\"ip\":\"${ip}\",\"port\":${b.control_port},\"nbd_port\":${b.nbd_port},\"drive\":\"${drv}\",\"games\":${b.game_count},\"nbd_active\":${nbd_s}}"
+}
+
+/// Parses a UDP LAN discovery beacon packet, falling back to `sender_ip` if `ip` is absent.
+pub fn decode_beacon(raw: [u8], sender_ip: str, now_ms: u64) -> Option<DiscoveredPeer> {
+    let cur = std.json.Cursor.new(raw)
+    let app = try { cur.field("app")?.as_str()? } catch { _ => return .None }
+    if (app != "bshare") { return .None }
+
+    let name = try { cur.field("name")?.as_str()? } catch { _ => "LanHare-Host" }
+    let ip_opt = try { cur.field("ip")?.as_str()? } catch { _ => "" }
+    let ip = if (bshare.protocol.is_valid_ipv4(ip_opt)) { ip_opt } else { sender_ip }
+    if (!bshare.protocol.is_valid_ipv4(ip)) { return .None }
+
+    let port = try { cur.field("port")?.as_u64()? } catch { _ => bshare.protocol.CONTROL_PORT.to_u64() }
+    let nbd_port = try { cur.field("nbd_port")?.as_u64()? } catch { _ => bshare.protocol.NBD_PORT.to_u64() }
+    let drive = try { cur.field("drive")?.as_str()? } catch { _ => "" }
+    let games = try { cur.field("games")?.as_u64()? } catch { _ => 0 }
+    let nbd_active = try { cur.field("nbd_active")?.as_bool()? } catch { _ => false }
+    let version = try { cur.field("ver")?.as_str()? } catch { _ => "" }
+
+    .Some(DiscoveredPeer {
+        name,
+        ip,
+        control_port: if (port > 0 && port <= 65535) { port.to_u16() } else { bshare.protocol.CONTROL_PORT },
+        nbd_port: if (nbd_port > 0 && nbd_port <= 65535) { nbd_port.to_u16() } else { bshare.protocol.NBD_PORT },
+        drive,
+        game_count: games,
+        nbd_active,
+        version,
+        last_seen_ms: now_ms,
+    })
+}
+
+/// Inserts or refreshes a discovered peer by IP, returning true if it is newly seen.
+pub fn upsert_peer(mut peers: Vec<DiscoveredPeer>, move peer: DiscoveredPeer) -> bool {
+    for i in 0..peers.len() {
+        if (peers[i].ip == peer.ip) {
+            peers[i] = move peer
+            return false
+        }
+    }
+    peers.push(move peer)
+    true
+}
+
+/// Drops peers that haven't announced within `PEER_TTL_MS`.
+pub fn prune_stale_peers(mut peers: Vec<DiscoveredPeer>, now_ms: u64) {
+    let kept: Vec<DiscoveredPeer> = []
+    for i in 0..peers.len() {
+        let p = peers[i].clone()
+        if (now_ms >= p.last_seen_ms && now_ms - p.last_seen_ms <= PEER_TTL_MS) {
+            kept.push(move p)
+        }
+    }
+    peers = move kept
+}

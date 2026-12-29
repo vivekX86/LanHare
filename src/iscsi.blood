@@ -1,0 +1,224 @@
+namespace bshare.iscsi
+
+pub const SECTOR_SIZE: u64 = 512
+pub const CACHE_CHUNK_SECTORS: u64 = 128 // 64 KB per cache slot
+pub const BHS_LEN: u64 = 48
+
+pub const OP_NOP_OUT: u8 = 0x00
+pub const OP_SCSI_CMD: u8 = 0x01
+pub const OP_LOGIN_REQ: u8 = 0x03
+pub const OP_TEXT_REQ: u8 = 0x04
+pub const OP_DATA_OUT: u8 = 0x05
+pub const OP_LOGOUT_REQ: u8 = 0x06
+
+pub const OP_NOP_IN: u8 = 0x20
+pub const OP_SCSI_RESP: u8 = 0x21
+pub const OP_LOGIN_RESP: u8 = 0x23
+pub const OP_TEXT_RESP: u8 = 0x24
+pub const OP_DATA_IN: u8 = 0x25
+pub const OP_LOGOUT_RESP: u8 = 0x26
+pub const OP_R2T: u8 = 0x31
+
+pub fn rd_be16(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+pub fn rd_be24(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 16) | (b[off + 1].to_u32() << 8) | b[off + 2].to_u32()
+}
+
+pub fn rd_be32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24)
+        | (b[off + 1].to_u32() << 16)
+        | (b[off + 2].to_u32() << 8)
+        | b[off + 3].to_u32()
+}
+
+pub fn rd_be64(b: [u8], off: u64) -> u64 {
+    (rd_be32(b, off).to_u64() << 32) | rd_be32(b, off + 4).to_u64()
+}
+
+pub fn wr_be16(mut b: [u8], off: u64, v: u16) {
+    b[off] = ((v >> 8) & 0xFF).to_u8()
+    b[off + 1] = (v & 0xFF).to_u8()
+}
+
+pub fn wr_be24(mut b: [u8], off: u64, v: u32) {
+    b[off] = ((v >> 16) & 0xFF).to_u8()
+    b[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    b[off + 2] = (v & 0xFF).to_u8()
+}
+
+pub fn wr_be32(mut b: [u8], off: u64, v: u32) {
+    b[off] = ((v >> 24) & 0xFF).to_u8()
+    b[off + 1] = ((v >> 16) & 0xFF).to_u8()
+    b[off + 2] = ((v >> 8) & 0xFF).to_u8()
+    b[off + 3] = (v & 0xFF).to_u8()
+}
+
+pub fn wr_be64(mut b: [u8], off: u64, v: u64) {
+    wr_be32(mut b, off, (v >> 32).to_u32())
+    wr_be32(mut b, off + 4, (v & 0xFFFF_FFFF).to_u32())
+}
+
+/// Computes the 4-byte-aligned padded length of an iSCSI data segment.
+pub fn padded_len(data_len: u32) -> u32 {
+    (data_len + 3) & 0xFFFF_FFFC
+}
+
+/// Builds a wire-ready iSCSI PDU (48-byte BHS + data + 0-3 pad bytes).
+pub fn build_pdu(bhs: [u8], data: [u8]) -> Vec<u8> {
+    let dlen = data.len().to_u32()
+    let pad = (4 - (dlen & 3)) & 3
+    let out = Vec.filled<u8>(48 + data.len() + pad.to_u64(), 0)
+    for i in 0..48 {
+        out[i] = bhs[i]
+    }
+    out[4] = 0 // TotalAHSLength
+    wr_be24(mut out.items.slice_mut(0, out.len()), 5, dlen)
+    for i in 0..data.len() {
+        out[48 + i] = data[i]
+    }
+    move out
+}
+
+pub struct TextKv {
+    pub key: str
+    pub val: str
+}
+
+/// Parses NUL-delimited `key=val\0` pairs from Login or Text PDUs.
+pub fn parse_text_kv(data: [u8]) -> Vec<TextKv> {
+    let out: Vec<TextKv> = []
+    let start: u64 = 0
+    while (start < data.len()) {
+        let end = start
+        while (end < data.len() && data[end] != 0) {
+            end += 1
+        }
+        if (end > start) {
+            let seg = std.text.from_utf8_slice(data[start..end]) catch { _ => "" }
+            if ((try seg.find("=")).ok() is .Some(eq)) {
+                let k = seg[0..eq].clone()
+                let v = seg[(eq + 1)..seg.len()].clone()
+                out.push(TextKv { key: k, val: v })
+            }
+        }
+        start = end + 1
+    }
+    move out
+}
+
+pub fn append_kv(mut buf: std.bytes.Bytes, key: str, val: str) {
+    buf.push_str(key)
+    buf.push_byte('=')
+    buf.push_str(val)
+    buf.push_byte(0)
+}
+
+@derive(Copy, Eq)
+pub struct LbaRange {
+    pub lba: u64
+    pub count: u32
+}
+
+/// Decodes LBA + block count from SCSI READ/WRITE (6), (10), or (16) CDBs.
+pub fn decode_rw_cdb(cdb: [u8]) -> Option<LbaRange> {
+    if (cdb.len() < 16) { return .None }
+    let op = cdb[0]
+    if (op == 0x08 || op == 0x0A) {
+        let lba = ((cdb[1] & 0x1F).to_u64() << 16) | rd_be16(cdb, 2).to_u64()
+        let cnt = if (cdb[4] == 0) { 256 } else { cdb[4].to_u32() }
+        return .Some(LbaRange { lba, count: cnt })
+    }
+    if (op == 0x28 || op == 0x2A) {
+        let lba = rd_be32(cdb, 2).to_u64()
+        let cnt = rd_be16(cdb, 7).to_u32()
+        return .Some(LbaRange { lba, count: cnt })
+    }
+    if (op == 0x88 || op == 0x8A) {
+        let lba = rd_be64(cdb, 2)
+        let cnt = rd_be32(cdb, 10)
+        return .Some(LbaRange { lba, count: cnt })
+    }
+    .None
+}
+
+/// Builds the 36-byte standard SCSI INQUIRY response (compatible with Windows msiscsi).
+pub fn build_inquiry_std(lun_zero: bool) -> Vec<u8> {
+    let inq = Vec.filled<u8>(36, 0)
+    inq[0] = if (lun_zero) { 0x00 } else { 0x7F }
+    inq[2] = 0x05 // SPC-3
+    inq[3] = 0x02 // Response Data Format
+    inq[4] = 31
+    inq[7] = 0x02 // CmdQue
+    let vendor = std.bytes.of_str("LANHARE ")
+    let prod = std.bytes.of_str("ISCSI COW DISK  ")
+    let rev = std.bytes.of_str("0001")
+    for i in 0..8 { inq[8 + i] = vendor[i] }
+    for i in 0..16 { inq[16 + i] = prod[i] }
+    for i in 0..4 { inq[32 + i] = rev[i] }
+    move inq
+}
+
+/// Builds VPD page 0x83 (Device Identification — required by Windows msiscsi).
+pub fn build_inquiry_vpd83(lun_zero: bool) -> Vec<u8> {
+    let vpd = Vec.filled<u8>(44, 0)
+    vpd[0] = if (lun_zero) { 0x00 } else { 0x7F }
+    vpd[1] = 0x83
+    wr_be16(mut vpd.items.slice_mut(0, vpd.len()), 2, 40)
+    vpd[4] = 0x02
+    vpd[5] = 0x01
+    vpd[7] = 24
+    let desc = std.bytes.of_str("LANHARE ISCSI-COW-000001")
+    for i in 0..24 { vpd[8 + i] = desc[i] }
+    vpd[32] = 0x01
+    vpd[33] = 0x03
+    vpd[35] = 8
+    let naa = std.bytes.of_str("PLANHARE")
+    for i in 0..8 { vpd[36 + i] = naa[i] }
+    move vpd
+}
+
+/// Builds VPD page 0xB0 (Block Limits — advertises 2 MB max / 512 KB optimal transfers).
+pub fn build_inquiry_vpd_b0(lun_zero: bool) -> Vec<u8> {
+    let vpd = Vec.filled<u8>(64, 0)
+    vpd[0] = if (lun_zero) { 0x00 } else { 0x7F }
+    vpd[1] = 0xB0
+    let s = vpd.items.slice_mut(0, vpd.len())
+    wr_be16(mut s, 2, 60)
+    wr_be16(mut s, 6, 128)  // 64 KB granularity
+    wr_be32(mut s, 8, 4096) // 2 MB max transfer
+    wr_be32(mut s, 12, 1024) // 512 KB optimal transfer
+    move vpd
+}
+
+/// Encodes one 16-byte CoW index record `(lba, offset)` in little-endian format
+/// compatible with LanHare's `cow_index.bin`.
+pub fn encode_cow_idx_rec(lba: u64, offset: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u64_le(lba)
+    out.push_u64_le(offset)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy, Eq)
+pub struct CowIdxRec {
+    pub lba: u64
+    pub offset: u64
+}
+
+pub fn decode_cow_idx_rec(b: [u8]) -> Option<CowIdxRec> {
+    if (b.len() < 16) { return .None }
+    let lba = rd_le64(b, 0)
+    let off = rd_le64(b, 8)
+    .Some(CowIdxRec { lba, offset: off })
+}
+
+priv fn rd_le64(b: [u8], off: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..8 {
+        out = out | (b[off + i].to_u64() << (i * 8))
+    }
+    out
+}

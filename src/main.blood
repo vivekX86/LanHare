@@ -1,0 +1,2075 @@
+namespace bshare
+
+@derive(Copy, Eq)
+pub enum Tab {
+    Dashboard
+    Host
+    Join
+    Games
+    Drives
+}
+
+@derive(Copy, Eq)
+pub enum VhdxUnit {
+    MB
+    GB
+}
+
+pub enum Msg {
+    Tick
+    Resize { w: f32, h: f32 }
+    SelectTab { idx: u64 }
+    RefreshSystem
+    SetStatus { text: str }
+
+    // Host
+    PickAdapter { ip: str }
+    SetSharePath { path: str }
+    BrowseShareFolder
+    BrowseShareVhdx
+    UseSteamDir { path: str, open_host: bool }
+    StartHost
+    StopHost
+    RefreshInviteCode
+    CopyInviteCode
+    CopyHostIp
+    KickClient { id: str }
+
+    // Join
+    SetJoinInput { val: str }
+    SetMountLetter { val: str }
+    StepMountLetter { forward: bool }
+    ConnectTarget { target: str }
+    DisconnectClient
+    ForgetLastHost
+
+    // Games
+    SetGameSearch { q: str }
+    ScanGames
+    SyncSteamInfo
+    ToggleAddCustom
+    SetCustomName { val: str }
+    SetCustomFolder { val: str }
+    BrowseCustomFolder
+    SetCustomExe { val: str }
+    BrowseCustomExe
+    SaveCustomGame
+    RemoveCustomGame { appid: str }
+    LaunchGame { appid: str }
+    PickGameExe { appid: str }
+    OpenGameFolder { path: str }
+
+    // Drives & Settings
+    SetSubstFolder { val: str }
+    BrowseSubstFolder
+    UseSteamForSubst { path: str }
+    SetSubstLetter { val: str }
+    StepSubstLetter { forward: bool }
+    MapSubst
+    UnmapSubst { letter: str }
+    SetVhdxPath { val: str }
+    BrowseVhdxOutFolder
+    SetVhdxSize { val: str }
+    SetVhdxUnit { idx: u64 }
+    SetVhdxLabel { val: str }
+    SetVhdxLetter { val: str }
+    StepVhdxLetter { forward: bool }
+    CreateVhdx
+    SetAttachVhdxPath { val: str }
+    BrowseAttachVhdx
+    AttachVhdx
+    SetDataDir { val: str }
+    BrowseDataDir
+    SaveDataDir
+    ResetCowCache
+}
+
+pub struct AppState {
+    pub tab: Tab = .Dashboard
+    pub status_line: str = "Ready to share or join games on your home network."
+    pub status_is_err: bool = false
+    pub tick_count: u64 = 0
+    pub win_w: f32 = 1240.0
+    pub win_h: f32 = 780.0
+
+    // Telemetry snapshot
+    pub telemetry: bshare.telemetry.Telemetry = bshare.telemetry.Telemetry.new()
+
+    // Cached system state
+    pub adapters: Vec<bshare.win.AdapterInfo> = []
+    pub drives: Vec<bshare.win.DriveInfo> = []
+    pub steam_dirs: Vec<bshare.library.DetectedSteamDir> = []
+    pub free_letters: Vec<str> = []
+    pub data_dir: str = ""
+    pub last_host_ip: str = ""
+
+    // Host controls & live snapshot
+    pub host_active: bool = false
+    pub host_ip: str = ""
+    pub host_drive: str = ""
+    pub host_nbd_active: bool = false
+    pub host_nbd_status: str = "Not sharing yet"
+    pub host_invite_code: str = ""
+    pub host_invite_mode: str = ""
+    pub host_clients: Vec<bshare.session.ClientPeer> = []
+
+    // Join controls & live snapshot
+    pub join_input: str = ""
+    pub mount_letter: str = "G:"
+    pub cli_connected: bool = false
+    pub cli_host_ip: str = ""
+    pub cli_mount_letter: str = "G:"
+    pub cli_mount_status: str = ""
+    pub cli_link_status: str = "offline"
+    pub discovered: Vec<bshare.discovery.DiscoveredPeer> = []
+
+    // Games
+    pub game_search: str = ""
+    pub games: Vec<bshare.steam.GameEntry> = []
+    pub show_add_custom: bool = false
+    pub custom_name: str = ""
+    pub custom_folder: str = ""
+    pub custom_exe: str = ""
+
+    // Drives & Settings forms
+    pub subst_folder: str = ""
+    pub subst_letter: str = "S:"
+    pub vhdx_path: str = "C:\\LanHareGames.vhdx"
+    pub vhdx_size: str = "50"
+    pub vhdx_unit: VhdxUnit = .GB
+    pub vhdx_label: str = "LanHare"
+    pub vhdx_letter: str = "V:"
+    pub attach_vhdx_path: str = ""
+
+    // Activity Log
+    pub logs: Vec<bshare.session.LogLine> = []
+}
+
+// =============================================================================
+// Obsidian + Crimson-Red Palette
+// =============================================================================
+priv fn c_canvas() -> ui.Color { ui.Color.from_rgb(0x131214, 1.0) }
+priv fn c_navbar() -> ui.Color { ui.Color.from_rgb(0x181518, 1.0) }
+priv fn c_surface() -> ui.Color { ui.Color.from_rgb(0x201B1E, 1.0) }
+priv fn c_surface_hi() -> ui.Color { ui.Color.from_rgb(0x2A2327, 1.0) }
+priv fn c_control() -> ui.Color { ui.Color.from_rgb(0x151215, 1.0) }
+priv fn c_line() -> ui.Color { ui.Color.from_rgb(0x382D32, 1.0) }
+priv fn c_line_purple() -> ui.Color { ui.Color.from_rgb(0x6E3440, 1.0) }
+priv fn c_accent() -> ui.Color { ui.Color.from_rgb(0xFF5E6C, 1.0) }
+priv fn c_accent_hover() -> ui.Color { ui.Color.from_rgb(0xFF7D88, 1.0) }
+priv fn c_accent_ink() -> ui.Color { ui.Color.from_rgb(0x1A0A0D, 1.0) }
+priv fn c_accent_soft() -> ui.Color { ui.Color.over_srgb(c_navbar(), c_accent(), 0.17) }
+priv fn c_accent_soft_card() -> ui.Color { ui.Color.over_srgb(c_surface(), c_accent(), 0.15) }
+priv fn c_accent_border() -> ui.Color { ui.Color.over_srgb(c_navbar(), c_accent(), 0.45) }
+priv fn c_ok_bg() -> ui.Color { ui.Color.from_rgb(0x203128, 1.0) }
+priv fn c_ok_line() -> ui.Color { ui.Color.from_rgb(0x345A45, 1.0) }
+priv fn c_ok_ink() -> ui.Color { ui.Color.from_rgb(0xA9DCBF, 1.0) }
+priv fn c_warn_bg() -> ui.Color { ui.Color.from_rgb(0x382B1E, 1.0) }
+priv fn c_warn_line() -> ui.Color { ui.Color.from_rgb(0x634B2A, 1.0) }
+priv fn c_warn_ink() -> ui.Color { ui.Color.from_rgb(0xFFD79A, 1.0) }
+priv fn c_danger_bg() -> ui.Color { ui.Color.from_rgb(0x3B1D22, 1.0) }
+priv fn c_danger_line() -> ui.Color { ui.Color.from_rgb(0x7D303C, 1.0) }
+priv fn c_danger_ink() -> ui.Color { ui.Color.from_rgb(0xFFC2C8, 1.0) }
+priv fn c_stop() -> ui.Color { ui.Color.from_rgb(0xB91C1C, 1.0) }
+priv fn c_stop_hover() -> ui.Color { ui.Color.from_rgb(0xDC2626, 1.0) }
+priv fn c_ink() -> ui.Color { ui.Color.from_rgb(0xF7F2F3, 1.0) }
+priv fn c_ink_lav() -> ui.Color { ui.Color.from_rgb(0xFFE8EB, 1.0) }
+priv fn c_muted() -> ui.Color { ui.Color.from_rgb(0xB0A2A6, 1.0) }
+
+priv const NAVBAR_HEIGHT_PT: f32 = 33.0
+priv const NAV_ITEM_H_PT: f32 = 26.0
+priv const CTRL_H_PT: f32 = 34.0
+priv const CAPTION_RESERVED_PT: f32 = 146.0
+
+// Subtle zero-bounce spring curves for native D3D12 transitions
+priv fn tr_tab() -> ui.Transition {
+    .Curve(motion.Spring { duration: 0.22, bounce: 0.0 })
+}
+
+priv fn tr_panel() -> ui.Transition {
+    .Curve(motion.Spring { duration: 0.20, bounce: 0.0 })
+}
+
+priv fn tr_ui() -> ui.Transition {
+    .Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if (a < b) { a } else { b }
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if (x < lo) { lo } else if (x > hi) { hi } else { x }
+}
+
+/// Gentle proportional UI scale (1.0 at 1240×780, capped at 1.22 so text never overflows controls).
+priv fn ui_scale(s: AppState) -> f32 {
+    clamp_f32(min_f32(s.win_w / 1240.0, s.win_h / 780.0), 0.94, 1.22)
+}
+
+/// Centered 16:9-proportioned content width matching the current window scale.
+priv fn content_width(s: AppState) -> f32 {
+    let sc = ui_scale(s)
+    clamp_f32(min_f32(s.win_w - 36.0 * sc, 1220.0 * sc), 600.0, 1480.0)
+}
+
+// =============================================================================
+// Reusable Styled Components
+// =============================================================================
+priv fn card_style_s(mut v: ui.View<Msg>, sc: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_surface())
+        border: .Some(c_line())
+        border_w: 1.0
+        radius: 10.0 * sc
+        pad: ui.Insets.all(14.0 * sc)
+    })
+}
+
+priv fn hero_card_style_s(mut v: ui.View<Msg>, sc: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_surface())
+        border: .Some(c_line_purple())
+        border_w: 1.0
+        radius: 10.0 * sc
+        pad: ui.Insets.all(14.0 * sc)
+    })
+}
+
+priv fn well_style_s(mut v: ui.View<Msg>, sc: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_control())
+        border: .Some(ui.Color.from_rgb(0x2D2328, 1.0))
+        border_w: 1.0
+        radius: 8.0 * sc
+        pad: ui.Insets.xy(12.0 * sc, 9.0 * sc)
+    })
+}
+
+priv fn input_style_s(mut v: ui.View<Msg>, sc: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_control())
+        border: .Some(ui.Color.from_rgb(0x403137, 1.0))
+        border_w: 1.0
+        radius: 7.0
+        color: .Some(c_ink())
+        font: ui.Font.sized(13.0 * clamp_f32(sc, 0.96, 1.12), ui.FACE_REGULAR)
+        pad: ui.Insets.xy(11.0, 7.0)
+    })
+}
+
+priv fn title_style_s(mut v: ui.View<Msg>, sc: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(15.0 * sc, ui.FACE_SEMIBOLD)
+        color: .Some(c_ink())
+    })
+}
+
+priv fn section_label_style_s(mut v: ui.View<Msg>, sc: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(11.0 * sc, ui.FACE_MEDIUM)
+        color: .Some(c_muted())
+    })
+}
+
+priv fn kpi_style_s(mut v: ui.View<Msg>, sc: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(22.0 * sc, ui.FACE_TABULAR_MONO)
+        color: .Some(c_ink_lav())
+    })
+}
+
+priv fn muted_style_s(mut v: ui.View<Msg>, sc: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(12.0 * sc, ui.FACE_REGULAR)
+        color: .Some(c_muted())
+    })
+}
+
+priv fn body_style_s(mut v: ui.View<Msg>, sc: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(13.0 * sc, ui.FACE_REGULAR)
+        color: .Some(c_ink())
+    })
+}
+
+priv fn mono_style_s(mut v: ui.View<Msg>, sc: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(12.0 * sc, ui.FACE_TABULAR_MONO)
+        color: .Some(c_ink_lav())
+    })
+}
+
+priv fn card_style(mut v: ui.View<Msg>) -> ui.StyleId { card_style_s(mut v, 1.0) }
+priv fn hero_card_style(mut v: ui.View<Msg>) -> ui.StyleId { hero_card_style_s(mut v, 1.0) }
+priv fn well_style(mut v: ui.View<Msg>) -> ui.StyleId { well_style_s(mut v, 1.0) }
+priv fn input_style(mut v: ui.View<Msg>) -> ui.StyleId { input_style_s(mut v, 1.0) }
+priv fn title_style(mut v: ui.View<Msg>) -> ui.StyleId { title_style_s(mut v, 1.0) }
+priv fn section_label_style(mut v: ui.View<Msg>) -> ui.StyleId { section_label_style_s(mut v, 1.0) }
+priv fn kpi_style(mut v: ui.View<Msg>) -> ui.StyleId { kpi_style_s(mut v, 1.0) }
+priv fn muted_style(mut v: ui.View<Msg>) -> ui.StyleId { muted_style_s(mut v, 1.0) }
+priv fn body_style(mut v: ui.View<Msg>) -> ui.StyleId { body_style_s(mut v, 1.0) }
+priv fn mono_style(mut v: ui.View<Msg>) -> ui.StyleId { mono_style_s(mut v, 1.0) }
+
+/// Centered clickable button container — guarantees pixel-exact horizontal & vertical text alignment.
+priv fn ui_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    w: ui.Sizing,
+    h_pt: f32,
+    box_st: ui.StyleId,
+    txt_st: ui.StyleId,
+    move msg: Msg,
+) {
+    v.row(key, ui.Box { w, h: .Fixed { pt: h_pt }, align: .Center, justify: .Center, style: box_st }) { mut v =>
+        v.text("t", label, txt_st)
+    }
+    v.on_click(move msg)
+}
+
+priv fn primary_btn(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_accent())
+        hover_bg: .Some(c_accent_hover())
+        pressed_bg: .Some(ui.Color.from_rgb(0xE04453, 1.0))
+        pressed_opacity: .Some(0.88)
+        radius: 7.0
+        pad: ui.Insets.xy(14.0, 0.0)
+        transition: tr_ui()
+        animate: true
+    })
+    let tx = v.style(ui.Style {
+        color: .Some(c_accent_ink())
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+    })
+    ui_btn(mut v, key, label, .Hug, CTRL_H_PT, st, tx, move msg)
+}
+
+priv fn secondary_btn(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x272125, 1.0))
+        hover_bg: .Some(ui.Color.from_rgb(0x342B30, 1.0))
+        pressed_bg: .Some(ui.Color.from_rgb(0x1F1A1D, 1.0))
+        pressed_opacity: .Some(0.90)
+        border: .Some(ui.Color.from_rgb(0x403238, 1.0))
+        hover_border: .Some(c_line_purple())
+        border_w: 1.0
+        radius: 7.0
+        pad: ui.Insets.xy(13.0, 0.0)
+        transition: tr_ui()
+        animate: true
+    })
+    let tx = v.style(ui.Style {
+        color: .Some(c_ink())
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    ui_btn(mut v, key, label, .Hug, CTRL_H_PT, st, tx, move msg)
+}
+
+priv fn danger_btn(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_stop())
+        hover_bg: .Some(c_stop_hover())
+        pressed_bg: .Some(ui.Color.from_rgb(0x991B1B, 1.0))
+        pressed_opacity: .Some(0.90)
+        radius: 7.0
+        pad: ui.Insets.xy(14.0, 0.0)
+        transition: tr_ui()
+        animate: true
+    })
+    let tx = v.style(ui.Style {
+        color: .Some(c_ink())
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+    })
+    ui_btn(mut v, key, label, .Hug, CTRL_H_PT, st, tx, move msg)
+}
+
+priv fn soft_danger_btn(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_danger_bg())
+        hover_bg: .Some(ui.Color.from_rgb(0x4F2F36, 1.0))
+        pressed_opacity: .Some(0.90)
+        border: .Some(c_danger_line())
+        hover_border: .Some(c_accent())
+        border_w: 1.0
+        radius: 7.0
+        pad: ui.Insets.xy(12.0, 0.0)
+        transition: tr_ui()
+        animate: true
+    })
+    let tx = v.style(ui.Style {
+        color: .Some(c_danger_ink())
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    ui_btn(mut v, key, label, .Hug, CTRL_H_PT, st, tx, move msg)
+}
+
+priv fn pill_sized(mut v: ui.View<Msg>, key: str, label: str, bg: ui.Color, border: ui.Color, fg: ui.Color, h_pt: f32, rad: f32) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: rad
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let tx = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(fg)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h_pt }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.text("t", label, tx)
+    }
+}
+
+priv fn pill(mut v: ui.View<Msg>, key: str, label: str, bg: ui.Color, border: ui.Color, fg: ui.Color) {
+    pill_sized(mut v, key, label, bg, border, fg, 24.0, 6.0)
+}
+
+priv fn nav_pill(mut v: ui.View<Msg>, key: str, label: str, bg: ui.Color, border: ui.Color, fg: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 0.0)
+        transition: tr_ui()
+        animate: true
+        fade_enter: true
+        fade_exit: true
+    })
+    let tx = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(fg)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: NAV_ITEM_H_PT }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.text("t", label, tx)
+    }
+}
+
+priv fn pill_purple(mut v: ui.View<Msg>, key: str, label: str) {
+    pill(mut v, key, label, c_accent_soft_card(), c_line_purple(), c_ink_lav())
+}
+
+priv fn pill_ok(mut v: ui.View<Msg>, key: str, label: str) {
+    pill(mut v, key, label, c_ok_bg(), c_ok_line(), c_ok_ink())
+}
+
+priv fn pill_warn(mut v: ui.View<Msg>, key: str, label: str) {
+    pill(mut v, key, label, c_warn_bg(), c_warn_line(), c_warn_ink())
+}
+
+priv fn pill_neutral(mut v: ui.View<Msg>, key: str, label: str) {
+    pill(mut v, key, label, ui.Color.from_rgb(0x282832, 1.0), c_line(), c_muted())
+}
+
+/// Exact original LanHare SVG hare icon (viewBox="0 0 40 40") drawn on the GPU canvas.
+/// path: m7 29 6-8-9 1 8-8 12-1-6-9 10 7-2-10 7 12 4 5-6 4-6-1-5 6-9 3-5 4H2z
+/// eye:  circle cx="31" cy="16" r="1.25"
+priv fn draw_hare_logo(mut v: ui.View<Msg>) {
+    let ink = c_accent()
+    let eye = c_navbar()
+    let sz: f32 = 20.0
+    let sc: f32 = sz / 40.0
+    let st = v.style(ui.Style { bg: .None })
+    v.canvas_static_styled("hare_logo", ui.Size { w: sz, h: sz }, st) { mut ctx =>
+        let p0  = ui.canvas.Pt { x:  7.0 * sc, y: 29.0 * sc }
+        let p1  = ui.canvas.Pt { x: 13.0 * sc, y: 21.0 * sc }
+        let p2  = ui.canvas.Pt { x:  4.0 * sc, y: 22.0 * sc }
+        let p3  = ui.canvas.Pt { x: 12.0 * sc, y: 14.0 * sc }
+        let p4  = ui.canvas.Pt { x: 24.0 * sc, y: 13.0 * sc }
+        let p5  = ui.canvas.Pt { x: 18.0 * sc, y:  4.0 * sc }
+        let p6  = ui.canvas.Pt { x: 28.0 * sc, y: 11.0 * sc }
+        let p7  = ui.canvas.Pt { x: 26.0 * sc, y:  1.0 * sc }
+        let p8  = ui.canvas.Pt { x: 33.0 * sc, y: 13.0 * sc }
+        let p9  = ui.canvas.Pt { x: 37.0 * sc, y: 18.0 * sc }
+        let p10 = ui.canvas.Pt { x: 31.0 * sc, y: 22.0 * sc }
+        let p11 = ui.canvas.Pt { x: 25.0 * sc, y: 21.0 * sc }
+        let p12 = ui.canvas.Pt { x: 20.0 * sc, y: 27.0 * sc }
+        let p13 = ui.canvas.Pt { x: 11.0 * sc, y: 30.0 * sc }
+        let p14 = ui.canvas.Pt { x:  6.0 * sc, y: 34.0 * sc }
+        let p15 = ui.canvas.Pt { x:  2.0 * sc, y: 34.0 * sc }
+
+        // Verified exact ear-clipped triangulation (signed area = 378.5 = sum)
+        ctx.tri_solid(p1, p2, p3, ink, 0u32)
+        ctx.tri_solid(p1, p3, p4, ink, 0u32)
+        ctx.tri_solid(p0, p1, p4, ink, 0u32)
+        ctx.tri_solid(p15, p0, p4, ink, 0u32)
+        ctx.tri_solid(p4, p5, p6, ink, 0u32)
+        ctx.tri_solid(p15, p4, p6, ink, 0u32)
+        ctx.tri_solid(p6, p7, p8, ink, 0u32)
+        ctx.tri_solid(p15, p6, p8, ink, 0u32)
+        ctx.tri_solid(p8, p9, p10, ink, 0u32)
+        ctx.tri_solid(p8, p10, p11, ink, 0u32)
+        ctx.tri_solid(p15, p8, p11, ink, 0u32)
+        ctx.tri_solid(p11, p12, p13, ink, 0u32)
+        ctx.tri_solid(p15, p11, p13, ink, 0u32)
+        ctx.tri_solid(p13, p14, p15, ink, 0u32)
+
+        // Exact eye circle cx=31, cy=16, r=1.25 (octagon fan)
+        let ec = ui.canvas.Pt { x: 31.0 * sc, y: 16.0 * sc }
+        let r = 1.25 * sc
+        let d = r * 0.7071
+        let e0 = ui.canvas.Pt { x: ec.x + r, y: ec.y }
+        let e1 = ui.canvas.Pt { x: ec.x + d, y: ec.y + d }
+        let e2 = ui.canvas.Pt { x: ec.x,     y: ec.y + r }
+        let e3 = ui.canvas.Pt { x: ec.x - d, y: ec.y + d }
+        let e4 = ui.canvas.Pt { x: ec.x - r, y: ec.y }
+        let e5 = ui.canvas.Pt { x: ec.x - d, y: ec.y - d }
+        let e6 = ui.canvas.Pt { x: ec.x,     y: ec.y - r }
+        let e7 = ui.canvas.Pt { x: ec.x + d, y: ec.y - d }
+        ctx.tri_solid(ec, e0, e1, eye, 0u32)
+        ctx.tri_solid(ec, e1, e2, eye, 0u32)
+        ctx.tri_solid(ec, e2, e3, eye, 0u32)
+        ctx.tri_solid(ec, e3, e4, eye, 0u32)
+        ctx.tri_solid(ec, e4, e5, eye, 0u32)
+        ctx.tri_solid(ec, e5, e6, eye, 0u32)
+        ctx.tri_solid(ec, e6, e7, eye, 0u32)
+        ctx.tri_solid(ec, e7, e0, eye, 0u32)
+    }
+}
+
+/// Reusable proper Windows drive-letter selector (`<` `[ S:\ ]` `>`) matching 34pt field height.
+priv fn drive_letter_picker(
+    mut v: ui.View<Msg>,
+    key: str,
+    current: str,
+    move prev_msg: Msg,
+    move next_msg: Msg,
+) {
+    let norm = bshare.protocol.normalize_drive_letter(current) ?? "G:"
+    let box_st = v.style(ui.Style {
+        bg: .Some(c_control())
+        border: .Some(c_line_purple())
+        border_w: 1.0
+        radius: 7.0
+        pad: ui.Insets.xy(8.0, 0.0)
+    })
+    let step_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x272125, 1.0))
+        hover_bg: .Some(c_accent_soft_card())
+        border: .Some(c_line())
+        hover_border: .Some(c_accent())
+        border_w: 1.0
+        radius: 7.0
+        transition: tr_ui()
+        animate: true
+    })
+    let step_tx = v.style(ui.Style {
+        color: .Some(c_ink_lav())
+        font: ui.Font.sized(12.5, ui.FACE_TABULAR_MONO)
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_TABULAR_MONO)
+        color: .Some(c_accent())
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CTRL_H_PT }, gap: 4.0, align: .Center }) { mut v =>
+        ui_btn(mut v, "prev", "<", .Fixed { pt: 30.0 }, CTRL_H_PT, step_st, step_tx, move prev_msg)
+        v.row("val_box", ui.Box { w: .Fixed { pt: 52.0 }, h: .Fixed { pt: CTRL_H_PT }, justify: .Center, align: .Center, style: box_st }) { mut v =>
+            v.text("ltr", "${norm}\\", lbl_st)
+        }
+        ui_btn(mut v, "next", ">", .Fixed { pt: 30.0 }, CTRL_H_PT, step_st, step_tx, move next_msg)
+    }
+}
+
+priv fn draw_sparkline(mut v: ui.View<Msg>, samples: [u64], width_pt: f32, height_pt: f32) {
+    let max_val: u64 = 1024
+    for i in 0..samples.len() {
+        if (samples[i] > max_val) { max_val = samples[i] }
+    }
+    let copied: Vec<u64> = []
+    for i in 0..samples.len() { copied.push(samples[i]) }
+    let w = clamp_f32(width_pt, 320.0, 2200.0)
+    let h = clamp_f32(height_pt, 110.0, 340.0)
+    let grid_ink = ui.Color.from_rgb(0x30242A, 1.0)
+    let line_ink = c_accent()
+    let fill_top = ui.Color.over_srgb(c_control(), c_accent(), 0.25)
+    let fill_bot = ui.Color.over_srgb(c_control(), c_accent(), 0.03)
+    let peak_ink = ui.Color.from_rgb(0xFF9CA5, 0.45)
+    let st = v.style(ui.Style {
+        bg: .Some(c_control())
+        border: .Some(c_line())
+        border_w: 1.0
+        radius: 9.0
+    })
+    v.canvas_static_styled("sparkline", ui.Size { w, h }, st) { mut ctx =>
+        let g_st = ui.canvas.StrokeStyle { width: 1.0, ink: grid_ink }
+        let s_st = ui.canvas.StrokeStyle { width: 2.2, ink: line_ink }
+        let p_st = ui.canvas.StrokeStyle { width: 1.0, ink: peak_ink }
+        for gi in 1..4 {
+            let gy = h * (gi.to_f32() / 4.0)
+            ctx.line(ui.canvas.Pt { x: 8.0, y: gy }, ui.canvas.Pt { x: w - 8.0, y: gy }, g_st)
+        }
+        if (copied.len() >= 2) {
+            let step = (w - 16.0) / (copied.len() - 1).to_f32()
+            let max_f = max_val.to_f32()
+            let base_y = h - 8.0
+            for i in 1..copied.len() {
+                let x0 = 8.0 + (i - 1).to_f32() * step
+                let y0 = h - 10.0 - ((copied[i - 1].to_f32() / max_f) * (h - 22.0))
+                let x1 = 8.0 + i.to_f32() * step
+                let y1 = h - 10.0 - ((copied[i].to_f32() / max_f) * (h - 22.0))
+                let p0 = ui.canvas.Pt { x: x0, y: y0 }
+                let p1 = ui.canvas.Pt { x: x1, y: y1 }
+                let b0 = ui.canvas.Pt { x: x0, y: base_y }
+                let b1 = ui.canvas.Pt { x: x1, y: base_y }
+                ctx.tri(p0, p1, b1, fill_top, fill_top, fill_bot, 0u32)
+                ctx.tri(p0, b1, b0, fill_top, fill_bot, fill_bot, 0u32)
+                ctx.line(p0, p1, s_st)
+            }
+            ctx.line(ui.canvas.Pt { x: 8.0, y: 10.0 }, ui.canvas.Pt { x: w - 8.0, y: 10.0 }, p_st)
+        }
+    }
+}
+
+// =============================================================================
+// Integrated Frameless App Navbar (33pt Bar, Exact 16pt Centerline w/ Caption Btns)
+// =============================================================================
+priv fn nav_tab_btn(mut v: ui.View<Msg>, key: str, label: str, active: bool, idx: u64) {
+    let st = v.style(ui.Style {
+        bg: .Some(if (active) { c_accent_soft() } else { ui.Color.clear() })
+        hover_bg: .Some(if (active) { c_accent_soft() } else { ui.Color.from_rgb(0x2B2226, 1.0) })
+        border: .Some(if (active) { c_accent_border() } else { ui.Color.from_rgb(0x000000, 0.0) })
+        hover_border: .Some(if (active) { c_accent_border() } else { ui.Color.from_rgb(0x45353C, 1.0) })
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 0.0)
+        transition: tr_ui()
+        animate: true
+    })
+    let tx = v.style(ui.Style {
+        color: .Some(if (active) { c_ink_lav() } else { ui.Color.from_rgb(0x9E9CB0, 1.0) })
+        hover_color: .Some(c_ink())
+        font: ui.Font.sized(12.0, if (active) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    })
+    ui_btn(mut v, key, label, .Hug, NAV_ITEM_H_PT, st, tx, .SelectTab { idx })
+}
+
+priv fn draw_navbar(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c_navbar())
+        border_w: 0.0
+        pad: ui.Insets { left: 12.0, top: 0.0, right: CAPTION_RESERVED_PT, bottom: 0.0, specified: true }
+    })
+    let border_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x302328, 1.0)) })
+    let ref_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x272125, 1.0))
+        hover_bg: .Some(ui.Color.from_rgb(0x342B30, 1.0))
+        pressed_bg: .Some(ui.Color.from_rgb(0x1F1A1D, 1.0))
+        border: .Some(ui.Color.from_rgb(0x403238, 1.0))
+        hover_border: .Some(c_line_purple())
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 0.0)
+        transition: tr_ui()
+        animate: true
+    })
+    let ref_tx = v.style(ui.Style {
+        color: .Some(c_ink())
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+
+    v.col("navbar_wrap", ui.Box { h: .Fixed { pt: NAVBAR_HEIGHT_PT } }) { mut v =>
+        // Exact 32pt row matching Windows native 32pt caption buttons — everything shares center y=16pt!
+        v.row("navbar", ui.Box { h: .Fixed { pt: NAVBAR_HEIGHT_PT - 1.0 }, align: .Center, justify: .SpaceBetween, gap: 10.0, style: bar_st }) { mut v =>
+            v.row("nav_left", ui.Box { w: .Hug, h: .Fixed { pt: NAV_ITEM_H_PT }, align: .Center, gap: 12.0 }) { mut v =>
+                v.row("brand", ui.Box { w: .Hug, h: .Fixed { pt: NAV_ITEM_H_PT }, align: .Center, gap: 7.0 }) { mut v =>
+                    draw_hare_logo(mut v)
+                    let bt = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_BOLD), color: .Some(c_ink()) })
+                    v.text("name", "LanHare", bt)
+                }
+
+                // Equal 26pt height, 6pt radius, 12pt font across ALL tabs
+                v.row("nav_tabs", ui.Box { w: .Hug, h: .Fixed { pt: NAV_ITEM_H_PT }, align: .Center, gap: 4.0 }) { mut v =>
+                    nav_tab_btn(mut v, "nt_0", "Home", s.tab == .Dashboard, 0)
+                    nav_tab_btn(mut v, "nt_1", "Share", s.tab == .Host, 1)
+                    nav_tab_btn(mut v, "nt_2", "Join", s.tab == .Join, 2)
+                    nav_tab_btn(mut v, "nt_3", "Games (${s.games.len()})", s.tab == .Games, 3)
+                    nav_tab_btn(mut v, "nt_4", "Drives", s.tab == .Drives, 4)
+                }
+            }
+
+            // Subtle centered grip inside the ONLY draggable middle strip (4-way move cursor)
+            let grip_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x523B43, 1.0)), radius: 2.0 })
+            v.row("drag_grip", ui.Box { w: .Hug, h: .Fixed { pt: NAV_ITEM_H_PT }, align: .Center, gap: 4.0 }) { mut v =>
+                if (s.win_w >= 1060.0) {
+                    v.rect("dg0", ui.Box { w: .Fixed { pt: 3.5 }, h: .Fixed { pt: 3.5 }, style: grip_st })
+                    v.rect("dg1", ui.Box { w: .Fixed { pt: 3.5 }, h: .Fixed { pt: 3.5 }, style: grip_st })
+                    v.rect("dg2", ui.Box { w: .Fixed { pt: 3.5 }, h: .Fixed { pt: 3.5 }, style: grip_st })
+                }
+            }
+
+            // Right cluster — exact same 26pt height, 6pt radius, 12pt font as all nav tabs
+            v.row("nav_right", ui.Box { w: .Hug, h: .Fixed { pt: NAV_ITEM_H_PT }, align: .Center, gap: 6.0 }) { mut v =>
+                match s.telemetry.health {
+                    .Healthy => nav_pill(mut v, "hp", "Online", c_ok_bg(), c_ok_line(), c_ok_ink())
+                    .Degraded => nav_pill(mut v, "hp", "Slow link", c_warn_bg(), c_warn_line(), c_warn_ink())
+                    .Reconnecting => nav_pill(mut v, "hp", "Reconnecting", c_warn_bg(), c_warn_line(), c_warn_ink())
+                    .Offline => nav_pill(mut v, "hp", "Offline", ui.Color.from_rgb(0x272125, 1.0), ui.Color.from_rgb(0x3B2E34, 1.0), c_muted())
+                }
+                if (s.host_active) {
+                    nav_pill(mut v, "h_pill", "Sharing", c_accent_soft_card(), c_line_purple(), c_ink_lav())
+                } else if (s.cli_connected) {
+                    nav_pill(mut v, "c_pill", "Drive ${s.cli_mount_letter}\\", c_ok_bg(), c_ok_line(), c_ok_ink())
+                }
+                nav_pill(mut v, "spd_pill", bshare.protocol.format_rate(s.telemetry.current_bps), c_accent_soft_card(), c_line_purple(), c_ink_lav())
+                ui_btn(mut v, "btn_refresh_all", "Refresh", .Hug, NAV_ITEM_H_PT, ref_st, ref_tx, .RefreshSystem)
+            }
+        }
+        v.rect("nav_divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: border_st })
+    }
+}
+
+// =============================================================================
+// Tabs
+// =============================================================================
+priv fn draw_dashboard(s: AppState, mut v: ui.View<Msg>) {
+    let sc = ui_scale(s)
+    let cs = card_style_s(mut v, sc)
+    let hs = hero_card_style_s(mut v, sc)
+    let ts = title_style_s(mut v, sc)
+    let ks = kpi_style_s(mut v, sc)
+    let ms = muted_style_s(mut v, sc)
+    let bs = body_style_s(mut v, sc)
+    let sl = section_label_style_s(mut v, sc)
+
+    let cw = content_width(s)
+    let gap = 10.0 * sc
+    let pad = 14.0 * sc
+    let kpi_w = (cw - gap * 3.0) / 4.0
+    let hit_meter_w = clamp_f32(kpi_w - pad * 2.0 - 4.0, 80.0, 420.0)
+    let spark_w = clamp_f32(cw - pad * 2.0 - 4.0, 320.0, 2100.0)
+    let spark_h = clamp_f32(s.win_h * 0.24, 120.0, 310.0)
+
+    v.col("dash", ui.Box { gap }) { mut v =>
+        v.col("welcome", ui.Box { gap: 2.0 * sc }) { mut v =>
+            v.text("wt", "Play games across PCs on your network", ts)
+            v.text("ws", "Share a game folder with friends or join theirs — no re-downloading needed.", ms)
+        }
+
+        let quick_h = clamp_f32(148.0 * sc, 144.0, 182.0)
+        v.row("quick", ui.Box { h: .Fixed { pt: quick_h }, gap }) { mut v =>
+            v.col("q_host", ui.Box { h: .Fixed { pt: quick_h }, justify: .SpaceBetween, gap: 6.0 * sc, style: hs }) { mut v =>
+                v.row("qh_top", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("t", "Share your games", ts)
+                    pill_purple(mut v, "qh_ro", "Safe read-only")
+                }
+                v.text("d", if (s.host_active) { "Sharing ${s.host_drive}" } else { "Pick a game folder or Steam library so friends on your network can play." }, bs)
+                v.row("qh_bot", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("n", if (s.host_active) { "Friends can join right now from Join." } else { "Original files can't be edited or deleted." }, ms)
+                    primary_btn(mut v, "q_go_host", if (s.host_active) { "Manage Share" } else { "Share Games" }, .SelectTab { idx: 1 })
+                }
+            }
+            v.col("q_join", ui.Box { h: .Fixed { pt: quick_h }, justify: .SpaceBetween, gap: 6.0 * sc, style: cs }) { mut v =>
+                v.row("qj_top", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("t", "Join a friend", ts)
+                    pill_neutral(mut v, "qj_cnt", "${s.discovered.len()} nearby")
+                }
+                v.text("d", if (s.cli_connected) { "Connected as drive ${s.cli_mount_letter}\\ — open Games to play!" } else { "Pick a nearby PC automatically or paste the invite code a friend sent you." }, bs)
+                v.row("qj_bot", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("g", "${s.games.len()} game(s) • ${s.steam_dirs.len()} Steam folder(s)", ms)
+                    primary_btn(mut v, "q_go_join", if (s.cli_connected) { "View Connection" } else { "Find & Join" }, .SelectTab { idx: 2 })
+                }
+            }
+        }
+
+        let kpi_h = clamp_f32(114.0 * sc, 108.0, 140.0)
+        v.row("kpis", ui.Box { h: .Fixed { pt: kpi_h }, gap }) { mut v =>
+            v.col("kpi_spd", ui.Box { h: .Fixed { pt: kpi_h }, justify: .SpaceBetween, gap: 4.0 * sc, style: hs }) { mut v =>
+                v.text("l", "CURRENT SPEED", sl)
+                v.text("v", bshare.protocol.format_rate(s.telemetry.current_bps), ks)
+                v.text("p", "Best ${bshare.protocol.format_rate(s.telemetry.peak_bps)}", ms)
+            }
+            v.col("kpi_hit", ui.Box { h: .Fixed { pt: kpi_h }, justify: .SpaceBetween, gap: 4.0 * sc, style: cs }) { mut v =>
+                let pct = s.telemetry.hit_rate_pct()
+                v.text("l", "LOCAL CACHE", sl)
+                v.text("v", "${pct}%", ks)
+                ui.kit.meter(mut v, "hit_meter", pct.to_f32() / 100.0, 0.5, 0.25, hit_meter_w, .Dark)
+            }
+            v.col("kpi_cow", ui.Box { h: .Fixed { pt: kpi_h }, justify: .SpaceBetween, gap: 4.0 * sc, style: cs }) { mut v =>
+                v.text("l", "SAVED CHANGES", sl)
+                v.text("v", bshare.protocol.format_bytes(s.telemetry.cow_bytes), ks)
+                v.text("p", "Stored safely on this PC", ms)
+            }
+            v.col("kpi_link", ui.Box { h: .Fixed { pt: kpi_h }, justify: .SpaceBetween, gap: 4.0 * sc, style: cs }) { mut v =>
+                v.text("l", "NETWORK", sl)
+                v.text("v", "${s.telemetry.rtt_ms} ms", ks)
+                v.text("p", "${s.host_clients.len()} friend(s) • ${s.discovered.len()} nearby", ms)
+            }
+        }
+
+        v.col("spark_card", ui.Box { gap: 10.0 * sc, style: cs }) { mut v =>
+            v.row("spark_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("st", "Transfer Speed", ts)
+                v.text("sr", "Read ${bshare.protocol.format_bytes(s.telemetry.read_bytes_total)}  •  Saved ${bshare.protocol.format_bytes(s.telemetry.write_bytes_total)}", ms)
+            }
+            draw_sparkline(mut v, s.telemetry.samples_kbps, spark_w, spark_h)
+        }
+
+        v.col("log_card", ui.Box { gap: 6.0 * sc, style: cs }) { mut v =>
+            v.text("lt", "Recent Activity", sl)
+            if (s.logs.is_empty()) {
+                v.text("le", "Nothing yet — pick Share or Join above to get started.", ms)
+            } else {
+                let start = if (s.logs.len() > 6) { s.logs.len() - 6 } else { 0 }
+                let mn = mono_style_s(mut v, sc)
+                for i in start..s.logs.len() {
+                    let lg = s.logs[i]
+                    v.text("lg_${i}", "${lg.time}   ${lg.text}", mn)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_host(s: AppState, mut v: ui.View<Msg>) {
+    let sc = ui_scale(s)
+    let cs = card_style_s(mut v, sc)
+    let hs = hero_card_style_s(mut v, sc)
+    let ts = title_style_s(mut v, sc)
+    let ms = muted_style_s(mut v, sc)
+    let bs = body_style_s(mut v, sc)
+    let sl = section_label_style_s(mut v, sc)
+    let inp = input_style_s(mut v, sc)
+
+    v.col("host_tab", ui.Box { gap: 14.0 }) { mut v =>
+        let has_vhd = false
+        for i in 0..s.drives.len() {
+            if (s.drives[i].is_vhd) { has_vhd = true }
+        }
+        let has_steam = !s.steam_dirs.is_empty()
+        let host_row_h = clamp_f32(280.0 * sc, 268.0, 342.0) + (if (has_vhd) { 46.0 } else { 0.0 }) + (if (has_steam) { 68.0 } else { 0.0 })
+        v.row("host_grid", ui.Box { h: .Fixed { pt: host_row_h }, gap: 14.0 }) { mut v =>
+            // Left: Host config
+            v.col("h_cfg", ui.Box { h: .Fixed { pt: host_row_h }, justify: .SpaceBetween, gap: 10.0 * sc, style: cs }) { mut v =>
+                v.text("ht", "Share your games", ts)
+                v.text("hd", "Friends can only see games inside the folder or virtual drive you pick. The rest of your PC stays private.", ms)
+
+                v.text("al", "WHICH NETWORK TO USE", sl)
+                v.row("adapters", ui.Box { gap: 6.0 }) { mut v =>
+                    if (s.adapters.is_empty()) {
+                        v.text("no_ad", "No active Wi-Fi or Ethernet connection found.", ms)
+                    } else {
+                        for i in 0..s.adapters.len() {
+                            let a = s.adapters[i]
+                            let selected = a.ip == s.host_ip
+                            let st = v.style(ui.Style {
+                                bg: .Some(if (selected) { c_accent_soft_card() } else { c_control() })
+                                hover_bg: .Some(c_surface_hi())
+                                border: .Some(if (selected) { c_accent() } else { c_line() })
+                                hover_border: .Some(if (selected) { c_accent() } else { c_line_purple() })
+                                border_w: 1.0
+                                radius: 7.0
+                                pad: ui.Insets.xy(11.0, 0.0)
+                                transition: tr_ui()
+                                animate: true
+                            })
+                            let tx = v.style(ui.Style {
+                                color: .Some(if (selected) { c_ink_lav() } else { c_muted() })
+                                font: ui.Font.sized(12.0, if (selected) { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                            })
+                            ui_btn(mut v, "ad_${i}", "${a.name} (${a.ip})", .Hug, 30.0, st, tx, .PickAdapter { ip: a.ip.clone() })
+                        }
+                    }
+                }
+
+                v.text("sl_lbl", "GAME FOLDER TO SHARE", sl)
+                v.row("share_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.field("share_inp", "Pick a game folder or Steam library", s.host_drive, ui.FieldSpec { style: inp }, { move val => .SetSharePath { path: val } })
+                    secondary_btn(mut v, "btn_br_folder", "Browse Folder", .BrowseShareFolder)
+                    secondary_btn(mut v, "btn_br_vhdx", "Browse Disk", .BrowseShareVhdx)
+                }
+
+                if (has_vhd) {
+                    v.row("drv_chips", ui.Box { gap: 6.0 }) { mut v =>
+                        for i in 0..s.drives.len() {
+                            let d = s.drives[i]
+                            if (d.is_vhd) {
+                                secondary_btn(mut v, "vhd_${i}", "${d.letter}\\ (Virtual Drive)", .SetSharePath { path: d.root.clone() })
+                            }
+                        }
+                    }
+                }
+
+                if (!s.steam_dirs.is_empty()) {
+                    v.col("h_steam_wrap", ui.Box { gap: 5.0 }) { mut v =>
+                        v.text("hs_lbl", "YOUR STEAM FOLDERS (CLICK TO PICK)", sl)
+                        v.row("h_steam_chips", ui.Box { gap: 6.0 }) { mut v =>
+                            for i in 0..s.steam_dirs.len() {
+                                let sd = s.steam_dirs[i]
+                                let selected = bshare.protocol.equals_ci(s.host_drive, sd.library_root)
+                                let chip_st = v.style(ui.Style {
+                                    bg: .Some(if (selected) { c_accent_soft_card() } else { c_control() })
+                                    hover_bg: .Some(c_surface_hi())
+                                    border: .Some(if (selected) { c_accent() } else { c_line_purple() })
+                                    hover_border: .Some(c_accent())
+                                    border_w: 1.0
+                                    radius: 7.0
+                                    pad: ui.Insets.xy(10.0, 0.0)
+                                    transition: tr_ui()
+                                    animate: true
+                                })
+                                let chip_tx = v.style(ui.Style {
+                                    color: .Some(if (selected) { c_accent() } else { c_ink_lav() })
+                                    font: ui.Font.sized(11.5, if (selected) { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                                })
+                                ui_btn(mut v, "sd_${i}", "${sd.label} • ${sd.game_count}", .Hug, 28.0, chip_st, chip_tx, .UseSteamDir { path: sd.library_root.clone(), open_host: false })
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Right: Share preview & action (matching height with h_cfg!)
+            let prev_w = clamp_f32(content_width(s) * 0.34, 300.0, 520.0)
+            v.col("h_prev", ui.Box { w: .Fixed { pt: prev_w }, h: .Fixed { pt: host_row_h }, justify: .SpaceBetween, gap: 10.0 * sc, style: hs }) { mut v =>
+                v.row("hp_top", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("pt", "Ready to share?", ts)
+                    pill_purple(mut v, "ro_b", "Safe read-only")
+                }
+                let ws = well_style_s(mut v, sc)
+                v.col("sum_box", ui.Box { gap: 5.0, style: ws }) { mut v =>
+                    let net_txt = if (s.host_ip.is_empty()) { "None selected" } else { s.host_ip }
+                    let tgt_txt = if (s.host_drive.is_empty()) { "Choose a folder first" } else { s.host_drive }
+                    v.text("sn", "Network:  ${net_txt}", bs)
+                    v.text("sd", "Folder:   ${tgt_txt}", bs)
+                    v.text("sp", "Friends can play — they can't change your files.", ms)
+                }
+                if (s.host_active) {
+                    danger_btn(mut v, "btn_stop_host", "Stop Sharing", .StopHost)
+                } else {
+                    primary_btn(mut v, "btn_start_host", "Start Sharing", .StartHost)
+                }
+                v.text("h_nbd_msg", if (s.host_active) { "Sharing live — send the code below to friends." } else { s.host_nbd_status }, ms)
+            }
+        }
+
+        // Invite code panel
+        v.col("h_inv", ui.Box { gap: 10.0, style: cs }) { mut v =>
+            v.row("ih_top", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("it", "Invite Friends", ts)
+                if (s.host_active) {
+                    if (s.host_nbd_active) { pill_ok(mut v, "nbd_p", "Live") }
+                    else { pill_warn(mut v, "nbd_p", "List only") }
+                }
+            }
+            if (s.host_active) {
+                let inv_in = v.style(ui.Style {
+                    animate: true
+                    fade_enter: true
+                    enter_dy: 5.0 * sc
+                    transition: tr_panel()
+                    group_opacity: true
+                })
+                v.row("inv_row", ui.Box { gap: 10.0, align: .Center, style: inv_in }) { mut v =>
+                    let code_st = v.style(ui.Style {
+                        bg: .Some(c_control())
+                        border: .Some(c_accent())
+                        border_w: 1.0
+                        radius: 8.0
+                        pad: ui.Insets.xy(18.0, 10.0)
+                        font: ui.Font.sized(22.0, ui.FACE_TABULAR_MONO)
+                        color: .Some(c_accent())
+                    })
+                    v.text("code_v", if (s.host_invite_code.is_empty()) { s.host_ip } else { s.host_invite_code }, code_st)
+                    primary_btn(mut v, "btn_copy_code", "Copy Code", .CopyInviteCode)
+                    secondary_btn(mut v, "btn_copy_ip", "Copy Address", .CopyHostIp)
+                    secondary_btn(mut v, "btn_new_code", "New Code", .RefreshInviteCode)
+                }
+                v.text("im", "Send this code to a friend — or ask them to check the Join tab to find your PC automatically.", ms)
+            } else {
+                v.text("i_idle", "Click Start Sharing to get an easy invite code. Friends on the same network will also see your PC automatically.", ms)
+            }
+        }
+
+        // Connected clients
+        v.col("h_cli", ui.Box { gap: 8.0, style: cs }) { mut v =>
+            v.row("ch_top", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("ct", "Friends Connected", ts)
+                pill_ok(mut v, "cc_b", "${s.host_clients.len()}")
+            }
+            if (s.host_clients.is_empty()) {
+                v.text("ce", "No one connected yet. Waiting for friends to join...", ms)
+            } else {
+                for i in 0..s.host_clients.len() {
+                    let c = s.host_clients[i]
+                    let ws = v.style(ui.Style {
+                        bg: .Some(c_control())
+                        border: .Some(ui.Color.from_rgb(0x2D2328, 1.0))
+                        border_w: 1.0
+                        radius: 8.0 * sc
+                        pad: ui.Insets.xy(12.0 * sc, 9.0 * sc)
+                        animate: true
+                        fade_enter: true
+                        fade_exit: true
+                        enter_dy: 4.0 * sc
+                        transition: tr_panel()
+                    })
+                    v.row("cl_${i}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0, style: ws }) { mut v =>
+                        v.text("cn_${i}", "${c.hostname}  •  ${c.ip}  •  Joined at ${c.connected_at}", bs)
+                        soft_danger_btn(mut v, "ck_${i}", "Remove", .KickClient { id: c.id.clone() })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_join(s: AppState, mut v: ui.View<Msg>) {
+    let sc = ui_scale(s)
+    let cs = card_style_s(mut v, sc)
+    let hs = hero_card_style_s(mut v, sc)
+    let ts = title_style_s(mut v, sc)
+    let ms = muted_style_s(mut v, sc)
+    let bs = body_style_s(mut v, sc)
+    let sl = section_label_style_s(mut v, sc)
+    let inp = input_style_s(mut v, sc)
+
+    v.col("join_tab", ui.Box { gap: 14.0 }) { mut v =>
+        v.col("j_disc", ui.Box { gap: 10.0, style: hs }) { mut v =>
+            v.row("dh", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("dt", "Nearby PCs Sharing Games", ts)
+                if (s.discovered.is_empty()) { pill_neutral(mut v, "disc_cnt", "Looking...") }
+                else { pill_ok(mut v, "disc_cnt", "${s.discovered.len()} found") }
+            }
+            if (s.discovered.is_empty()) {
+                v.text("de", "Looking for friends sharing games on your network. They'll appear here automatically in a few seconds.", ms)
+            } else {
+                for i in 0..s.discovered.len() {
+                    let p = s.discovered[i]
+                    let ws = v.style(ui.Style {
+                        bg: .Some(c_control())
+                        border: .Some(ui.Color.from_rgb(0x2D2328, 1.0))
+                        border_w: 1.0
+                        radius: 8.0 * sc
+                        pad: ui.Insets.xy(12.0 * sc, 9.0 * sc)
+                        animate: true
+                        fade_enter: true
+                        fade_exit: true
+                        enter_dy: 4.0 * sc
+                        transition: tr_panel()
+                    })
+                    v.row("peer_${i}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0, style: ws }) { mut v =>
+                        v.col("pi_${i}", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text("pn_${i}", p.name, bs)
+                            v.text("pd_${i}", "${p.game_count} game(s) available  •  ${p.ip}", ms)
+                        }
+                        v.row("pa_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            if (p.nbd_active) { pill_ok(mut v, "pb_${i}", "Ready") }
+                            else { pill_warn(mut v, "pb_${i}", "List only") }
+                            primary_btn(mut v, "pj_${i}", "Join", .ConnectTarget { target: p.ip.clone() })
+                        }
+                    }
+                }
+            }
+        }
+
+        v.col("j_man", ui.Box { gap: 12.0, style: cs }) { mut v =>
+            v.text("mt", "Join with a Code", ts)
+            v.row("j_row", ui.Box { gap: 12.0, align: .End }) { mut v =>
+                v.col("j_col1", ui.Box { gap: 5.0 }) { mut v =>
+                    v.text("jl1", "INVITE CODE OR PC ADDRESS", sl)
+                    v.field("j_inp", "Paste the code your friend sent you", s.join_input, ui.FieldSpec { style: inp }, { move val => .SetJoinInput { val } })
+                }
+                v.col("j_col2", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+                    v.text("jl2", "DRIVE LETTER", sl)
+                    drive_letter_picker(mut v, "j_ltr_pick", s.mount_letter, .StepMountLetter { forward: false }, .StepMountLetter { forward: true })
+                }
+                if (s.cli_connected) {
+                    danger_btn(mut v, "btn_disc", "Disconnect", .DisconnectClient)
+                } else {
+                    primary_btn(mut v, "btn_conn", "Connect", .ConnectTarget { target: s.join_input.clone() })
+                }
+            }
+            if (!s.last_host_ip.is_empty() && !s.cli_connected) {
+                v.row("last_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text("ll", "Last joined: ${s.last_host_ip}", ms)
+                    secondary_btn(mut v, "btn_reconn", "Join Again", .ConnectTarget { target: s.last_host_ip.clone() })
+                    secondary_btn(mut v, "btn_forget", "Forget", .ForgetLastHost)
+                }
+            }
+            if (s.cli_connected) {
+                v.text("cm", "Connected to ${s.cli_host_ip} as drive ${s.cli_mount_letter}\\ — open the Games tab to play!", bs)
+            }
+        }
+    }
+}
+
+priv fn draw_games(s: AppState, mut v: ui.View<Msg>) {
+    let sc = ui_scale(s)
+    let cs = card_style_s(mut v, sc)
+    let ts = title_style_s(mut v, sc)
+    let ms = muted_style_s(mut v, sc)
+    let bs = body_style_s(mut v, sc)
+    let inp = input_style_s(mut v, sc)
+
+    v.col("games_tab", ui.Box { gap: 14.0 }) { mut v =>
+        v.col("g_bar", ui.Box { gap: 10.0, style: cs }) { mut v =>
+            v.row("g_top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.field("g_search", "Search your games...", s.game_search, ui.FieldSpec { style: inp }, { move val => .SetGameSearch { q: val } })
+                secondary_btn(mut v, "btn_sync_steam", "Fetch EXEs", .SyncSteamInfo)
+                secondary_btn(mut v, "btn_scan", "Refresh", .ScanGames)
+                primary_btn(mut v, "btn_add_cust", if (s.show_add_custom) { "Cancel" } else { "+ Add Game" }, .ToggleAddCustom)
+            }
+            if (s.show_add_custom) {
+                let cf_st = v.style(ui.Style {
+                    animate: true
+                    fade_enter: true
+                    fade_exit: true
+                    enter_dy: 6.0 * sc
+                    transition: tr_panel()
+                    group_opacity: true
+                })
+                v.col("cust_form", ui.Box { gap: 8.0, style: cf_st }) { mut v =>
+                    v.field("cf_name", "Game Name", s.custom_name, ui.FieldSpec { style: inp }, { move val => .SetCustomName { val } })
+                    v.row("cf_f_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.field("cf_folder", "Game Folder", s.custom_folder, ui.FieldSpec { style: inp }, { move val => .SetCustomFolder { val } })
+                        secondary_btn(mut v, "cf_br_f", "Browse", .BrowseCustomFolder)
+                    }
+                    v.row("cf_e_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.field("cf_exe", "Executable (optional override)", s.custom_exe, ui.FieldSpec { style: inp }, { move val => .SetCustomExe { val } })
+                        secondary_btn(mut v, "cf_br_e", "Pick .EXE", .BrowseCustomExe)
+                        primary_btn(mut v, "cf_save", "Save Game", .SaveCustomGame)
+                    }
+                }
+            }
+        }
+
+        if (!s.cli_connected && !s.host_active && !s.steam_dirs.is_empty()) {
+            let hs = v.style(ui.Style {
+                bg: .Some(c_surface())
+                border: .Some(c_line_purple())
+                border_w: 1.0
+                radius: 10.0 * sc
+                pad: ui.Insets.all(14.0 * sc)
+                animate: true
+                fade_enter: true
+                fade_exit: true
+                enter_dy: 6.0 * sc
+                transition: tr_panel()
+                group_opacity: true
+            })
+            let sl = section_label_style_s(mut v, sc)
+            v.col("g_steam_dirs", ui.Box { gap: 8.0, style: hs }) { mut v =>
+                v.row("gsd_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("gsd_t", "Found on This PC", sl)
+                    pill_purple(mut v, "gsd_cnt", "${s.steam_dirs.len()} folder(s)")
+                }
+                for i in 0..s.steam_dirs.len() {
+                    let sd = s.steam_dirs[i]
+                    let ws = well_style_s(mut v, sc)
+                    let open_target = if (!sd.common_dir.is_empty()) { sd.common_dir.clone() } else { sd.library_root.clone() }
+                    v.row("gsd_${i}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0, style: ws }) { mut v =>
+                        v.col("gsdi_${i}", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.row("gsdl_${i}", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                v.text("gsdn_${i}", sd.label, bs)
+                                if (sd.is_default) { pill_ok(mut v, "gsdd_${i}", "DEFAULT") }
+                                pill_neutral(mut v, "gsdg_${i}", "${sd.game_count} game(s)")
+                            }
+                            v.text("gsdp_${i}", sd.common_dir, ms)
+                        }
+                        v.row("gsda_${i}", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                            secondary_btn(mut v, "gsdo_${i}", "Open", .OpenGameFolder { path: open_target })
+                            primary_btn(mut v, "gsds_${i}", "Share", .UseSteamDir { path: sd.library_root.clone(), open_host: true })
+                        }
+                    }
+                }
+            }
+        }
+
+        v.col("g_list", ui.Box { gap: 8.0, style: cs }) { mut v =>
+            v.row("gl_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("gl_t", "Your Games (${s.games.len()})", ts)
+                if (s.cli_connected) { pill_ok(mut v, "gl_src", "FROM FRIEND") }
+                else if (s.host_active) { pill_ok(mut v, "gl_src", "SHARING LIVE") }
+                else if (!s.host_drive.is_empty()) { pill_purple(mut v, "gl_src", "SELECTED FOLDER") }
+                else if (!s.steam_dirs.is_empty()) { pill_purple(mut v, "gl_src", "FROM STEAM") }
+            }
+            let q = bshare.protocol.ascii_lower(s.game_search.trim())
+            let shown: u64 = 0
+            for i in 0..s.games.len() {
+                let g = s.games[i]
+                if (!q.is_empty() && !bshare.protocol.ascii_lower(g.name).contains(q) && !g.appid.contains(q)) {
+                    continue
+                }
+                shown += 1
+                let ws = well_style(mut v)
+                v.row("gm_${i}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0, style: ws }) { mut v =>
+                    v.col("gi_${i}", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        v.row("gt_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text("gn_${i}", g.name, bs)
+                            if (g.is_custom) { pill_purple(mut v, "gb_${i}", "CUSTOM") }
+                            else if (g.is_steam) { pill_ok(mut v, "gb_${i}", "STEAM") }
+                            else { pill_neutral(mut v, "gb_${i}", "FOLDER") }
+                        }
+                        let exe_txt = if (g.exe_rel.is_empty()) { "Opens in Steam" } else { g.exe_rel }
+                        v.text("gd_${i}", "${g.size_str}  •  ${exe_txt}", ms)
+                    }
+                    v.row("ga_${i}", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                        primary_btn(mut v, "gl_${i}", "Play", .LaunchGame { appid: g.appid.clone() })
+                        secondary_btn(mut v, "ge_${i}", "Pick executable", .PickGameExe { appid: g.appid.clone() })
+                        if (!g.folder_path.is_empty()) {
+                            secondary_btn(mut v, "go_${i}", "Open Folder", .OpenGameFolder { path: g.folder_path.clone() })
+                        }
+                        if (g.is_custom) {
+                            soft_danger_btn(mut v, "gr_${i}", "Remove", .RemoveCustomGame { appid: g.appid.clone() })
+                        }
+                    }
+                }
+            }
+            if (shown == 0) {
+                v.text("g_empty", "No games match. Share a folder, join a host, or click '+ Add Custom Game'.", ms)
+            }
+        }
+    }
+}
+
+priv fn draw_drives(s: AppState, mut v: ui.View<Msg>) {
+    let sc = ui_scale(s)
+    let cs = card_style_s(mut v, sc)
+    let hs = hero_card_style_s(mut v, sc)
+    let ts = title_style_s(mut v, sc)
+    let ms = muted_style_s(mut v, sc)
+    let bs = body_style_s(mut v, sc)
+    let sl = section_label_style_s(mut v, sc)
+    let inp = input_style_s(mut v, sc)
+
+    v.col("drv_tab", ui.Box { gap: 14.0 }) { mut v =>
+        // Active System & Virtual Drives
+        v.col("d_list", ui.Box { gap: 8.0, style: cs }) { mut v =>
+            v.row("dl_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("dt", "Your Drives", ts)
+                pill_purple(mut v, "free_cnt", "${s.free_letters.len()} letters free")
+            }
+            for i in 0..s.drives.len() {
+                let d = s.drives[i]
+                let used_frac: f32 = if (d.total_bytes > 0) {
+                    (d.total_bytes - d.free_bytes).to_f32() / d.total_bytes.to_f32()
+                } else { 0.0 }
+                let ws = well_style_s(mut v, sc)
+                v.row("dr_${i}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0, style: ws }) { mut v =>
+                    v.col("dcol_${i}", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        let lbl = if (d.label.is_empty()) { d.kind } else { d.label }
+                        v.text("dn_${i}", "${d.letter}\\   ${lbl}  (${d.fs})", bs)
+                        let sub = if (d.is_subst && !d.target.is_empty()) {
+                            "Mapped → ${d.target}"
+                        } else {
+                            "${bshare.protocol.format_bytes(d.free_bytes)} free / ${bshare.protocol.format_bytes(d.total_bytes)}"
+                        }
+                        v.text("ds_${i}", sub, ms)
+                    }
+                    v.row("da_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        let dm_w = clamp_f32(content_width(s) * 0.13, 88.0, 220.0)
+                        ui.kit.meter(mut v, "dm_${i}", used_frac, 0.8, 0.92, dm_w, .Dark)
+                        if (d.is_vhd) { pill_purple(mut v, "dk_${i}", "Virtual Disk") }
+                        else if (d.is_subst) { pill_ok(mut v, "dk_${i}", "Shortcut") }
+                        else { pill_neutral(mut v, "dk_${i}", d.kind) }
+                        if (d.is_subst) {
+                            soft_danger_btn(mut v, "du_${i}", "Remove", .UnmapSubst { letter: d.letter.clone() })
+                        }
+                    }
+                }
+            }
+        }
+
+        // Clean 2-column Drives tools: Virtual Game Drive (left) + Open Existing & Cache (right)
+        let drv_gap = 12.0
+        let side_h = clamp_f32((340.0 * sc - drv_gap) * 0.5, 160.0, 200.0)
+        let drv_card_h = side_h * 2.0 + drv_gap
+        v.row("d_forms", ui.Box { h: .Fixed { pt: drv_card_h }, gap: drv_gap }) { mut v =>
+            // VHDX Card with MB/GB Selector
+            v.col("vf", ui.Box { h: .Fixed { pt: drv_card_h }, justify: .SpaceBetween, gap: 8.0 * sc, style: hs }) { mut v =>
+                v.row("vh_top", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("vt", "Create a Virtual Game Drive", ts)
+                    pill_purple(mut v, "v_tag", "Grows as needed")
+                }
+                v.text("v_desc", "Creates a separate drive just for games. Only uses space for files you put inside.", ms)
+                v.col("vf_c1", ui.Box { gap: 5.0 }) { mut v =>
+                    v.text("vl1", "WHERE TO SAVE IT", sl)
+                    v.row("vr1", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.field("vf_p", "e.g. C:\\LanHareGames.vhdx", s.vhdx_path, ui.FieldSpec { style: inp }, { move val => .SetVhdxPath { val } })
+                        secondary_btn(mut v, "vf_br", "Choose Folder", .BrowseVhdxOutFolder)
+                    }
+                }
+                v.row("vr2", ui.Box { gap: 8.0, align: .End }) { mut v =>
+                    v.col("vc_sz", ui.Box { w: .Fixed { pt: 96.0 }, gap: 5.0 }) { mut v =>
+                        v.text("vls", "MAX SIZE", sl)
+                        v.field("vf_s", "50", s.vhdx_size, ui.FieldSpec { w: .Fixed { pt: 96.0 }, style: inp }, { move val => .SetVhdxSize { val } })
+                    }
+                    v.col("vc_unit", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+                        v.text("vlu", "UNIT", sl)
+                        let is_mb = (s.vhdx_unit == .MB)
+                        let u_wrap = v.style(ui.Style {
+                            bg: .Some(c_control())
+                            border: .Some(c_line())
+                            border_w: 1.0
+                            radius: 7.0
+                            pad: ui.Insets.all(3.0)
+                        })
+                        let u_on = v.style(ui.Style {
+                            bg: .Some(c_accent())
+                            radius: 5.0
+                            pad: ui.Insets.xy(11.0, 0.0)
+                            transition: tr_ui()
+                            animate: true
+                        })
+                        let u_off = v.style(ui.Style {
+                            bg: .Some(ui.Color.clear())
+                            hover_bg: .Some(c_surface_hi())
+                            radius: 5.0
+                            pad: ui.Insets.xy(11.0, 0.0)
+                            transition: tr_ui()
+                            animate: true
+                        })
+                        let u_tx_on = v.style(ui.Style {
+                            color: .Some(c_accent_ink())
+                            font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+                        })
+                        let u_tx_off = v.style(ui.Style {
+                            color: .Some(c_muted())
+                            font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                        })
+                        v.row("unit_seg", ui.Box { w: .Hug, h: .Fixed { pt: CTRL_H_PT }, align: .Center, gap: 2.0, style: u_wrap }) { mut v =>
+                            ui_btn(mut v, "u_mb", "MB", .Hug, 26.0, if (is_mb) { u_on } else { u_off }, if (is_mb) { u_tx_on } else { u_tx_off }, .SetVhdxUnit { idx: 0 })
+                            ui_btn(mut v, "u_gb", "GB", .Hug, 26.0, if (!is_mb) { u_on } else { u_off }, if (!is_mb) { u_tx_on } else { u_tx_off }, .SetVhdxUnit { idx: 1 })
+                        }
+                    }
+                    v.col("vc_lbl", ui.Box { gap: 5.0 }) { mut v =>
+                        v.text("vll", "DRIVE NAME", sl)
+                        v.field("vf_l", "LanHare", s.vhdx_label, ui.FieldSpec { style: inp }, { move val => .SetVhdxLabel { val } })
+                    }
+                }
+                v.row("vr3", ui.Box { gap: 10.0, align: .End, justify: .SpaceBetween }) { mut v =>
+                    v.col("vc_ltr", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+                        v.text("vld", "DRIVE LETTER", sl)
+                        drive_letter_picker(mut v, "vf_ltr_pick", s.vhdx_letter, .StepVhdxLetter { forward: false }, .StepVhdxLetter { forward: true })
+                    }
+                    primary_btn(mut v, "vf_go", "Create Disk", .CreateVhdx)
+                }
+                let is_mb = (s.vhdx_unit == .MB)
+                let unit_str = if (is_mb) { "MB" } else { "GB" }
+                let norm_v = bshare.protocol.normalize_drive_letter(s.vhdx_letter) ?? "Auto"
+                let amt_prev = std.num.parse_u64(s.vhdx_size.trim()) catch { _ => 0 }
+                let size_mb_opt = bshare.protocol.compute_vhdx_size_mb(amt_prev, is_mb)
+                let prev_txt = match size_mb_opt {
+                    .Ok(mb) => "Will create a ${s.vhdx_size.trim()} ${unit_str} (${bshare.protocol.format_bytes(mb * 1_048_576)}) drive at ${norm_v}\\ (only uses space as you fill it)."
+                    .Err(msg) => msg
+                }
+                v.text("v_prev", prev_txt, ms)
+            }
+
+            // Right stacked column: Open Existing Virtual Drive + Saved Game Cache
+            v.col("d_right_stack", ui.Box { h: .Fixed { pt: drv_card_h }, gap: drv_gap }) { mut v =>
+                v.col("att_card", ui.Box { h: .Fixed { pt: side_h }, justify: .SpaceBetween, gap: 8.0 * sc, style: cs }) { mut v =>
+                    v.col("att_top", ui.Box { gap: 4.0 }) { mut v =>
+                        v.text("at", "Open an Existing Virtual Drive", ts)
+                        v.text("a_desc", "Reconnect a .vhdx game drive you created earlier.", ms)
+                    }
+                    v.row("att_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.field("att_inp", "Pick a saved .vhdx file", s.attach_vhdx_path, ui.FieldSpec { style: inp }, { move val => .SetAttachVhdxPath { val } })
+                        secondary_btn(mut v, "att_br", "Browse", .BrowseAttachVhdx)
+                        primary_btn(mut v, "att_go", "Open Drive", .AttachVhdx)
+                    }
+                }
+
+                v.col("set_card", ui.Box { h: .Fixed { pt: side_h }, justify: .SpaceBetween, gap: 8.0 * sc, style: cs }) { mut v =>
+                    v.col("set_top", ui.Box { gap: 4.0 }) { mut v =>
+                        v.text("sct", "Saved Game Cache", ts)
+                        v.text("sc_desc", "Where temporary changes and game shortcuts are stored on this PC.", ms)
+                    }
+                    v.row("set_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.field("dd_inp", "Folder for temporary files", s.data_dir, ui.FieldSpec { style: inp }, { move val => .SetDataDir { val } })
+                        secondary_btn(mut v, "dd_br", "Browse", .BrowseDataDir)
+                        secondary_btn(mut v, "dd_save", "Save", .SaveDataDir)
+                        soft_danger_btn(mut v, "dd_reset", "Clear Cache", .ResetCowCache)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let sc = ui_scale(s)
+    let root_st = v.style(ui.Style { bg: .Some(c_canvas()) })
+    let body_st = v.style(ui.Style { pad: ui.Insets.xy(16.0 * sc, 14.0 * sc) })
+    let foot_st = v.style(ui.Style {
+        bg: .Some(c_navbar())
+        border: .Some(if (s.status_is_err) { c_danger_line() } else { ui.Color.from_rgb(0x302328, 1.0) })
+        border_w: 1.0
+        pad: ui.Insets.xy(16.0, 0.0)
+        transition: tr_ui()
+        animate: true
+    })
+    let foot_tx = v.style(ui.Style {
+        font: ui.Font.sized(11.0 * clamp_f32(sc, 1.0, 1.25), ui.FACE_REGULAR)
+        color: .Some(if (s.status_is_err) { c_danger_ink() } else { c_muted() })
+    })
+    let cw = content_width(s)
+    let tab_key = match s.tab {
+        .Dashboard => "tab_dash"
+        .Host => "tab_host"
+        .Join => "tab_join"
+        .Games => "tab_games"
+        .Drives => "tab_drives"
+    }
+    let tab_enter_st = v.style(ui.Style {
+        animate: true
+        fade_enter: true
+        enter_dy: 8.0 * sc
+        transition: tr_tab()
+        group_opacity: true
+    })
+
+    v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+        draw_navbar(s, mut v)
+
+        v.scroll("body_scroll", ui.Box { h: .Fill, gap: 0.0, style: body_st }) { mut v =>
+            // Guaranteed horizontal centering inside Scroll on all monitor resolutions
+            v.row("center_shell", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                v.col("content_wrap", ui.Box { w: .Fixed { pt: cw }, gap: 10.0 * sc }) { mut v =>
+                    v.col(tab_key, ui.Box { w: .Fill, gap: 0.0, style: tab_enter_st }) { mut v =>
+                        match s.tab {
+                            .Dashboard => draw_dashboard(s, mut v)
+                            .Host => draw_host(s, mut v)
+                            .Join => draw_join(s, mut v)
+                            .Games => draw_games(s, mut v)
+                            .Drives => draw_drives(s, mut v)
+                        }
+                    }
+                }
+            }
+        }
+
+        v.row("status_bar", ui.Box { h: .Fixed { pt: 26.0 * clamp_f32(sc, 1.0, 1.25) }, align: .Center, style: foot_st }) { mut v =>
+            v.text("sb_t", s.status_line, foot_tx)
+        }
+    }
+}
+
+// =============================================================================
+// State Helpers & Event Handler
+// =============================================================================
+priv fn push_ui_log(mut s: AppState, level: str, text: str) needs { bshare.platform.WinNative } {
+    let t = bshare.win.local_hms()
+    s.logs.push(bshare.session.LogLine { time: t, level: level.clone(), text: text.clone() })
+    if (s.logs.len() > 80) {
+        let kept: Vec<bshare.session.LogLine> = []
+        for i in (s.logs.len() - 80)..s.logs.len() { kept.push(s.logs[i].clone()) }
+        s.logs = move kept
+    }
+    s.status_line = text.clone()
+    s.status_is_err = (level == "ERR")
+}
+
+priv fn ensure_free_letter_defaults(mut s: AppState) {
+    if (s.free_letters.is_empty()) { return }
+    let norm_m = bshare.protocol.normalize_drive_letter(s.mount_letter) ?? ""
+    if (!s.free_letters.contains(norm_m)) {
+        s.mount_letter = s.free_letters[0].clone()
+    }
+    let norm_s = bshare.protocol.normalize_drive_letter(s.subst_letter) ?? ""
+    if (!s.free_letters.contains(norm_s)) {
+        let pick_s = if (s.free_letters.contains("S:")) { "S:" } else { s.free_letters[0].clone() }
+        s.subst_letter = pick_s
+    }
+    let norm_v = bshare.protocol.normalize_drive_letter(s.vhdx_letter) ?? ""
+    if (!s.free_letters.contains(norm_v)) {
+        let pick_v = if (s.free_letters.contains("V:")) { "V:" } else { s.free_letters[s.free_letters.len() - 1].clone() }
+        s.vhdx_letter = pick_v
+    }
+}
+
+priv fn refresh_games_view(mut s: AppState) needs { bshare.platform.WinNative } {
+    if (!s.host_drive.is_empty()) {
+        s.games = bshare.library.scan_all_games(s.host_drive)
+    } else if (!s.steam_dirs.is_empty()) {
+        s.games = bshare.library.scan_local_steam_games(s.steam_dirs)
+    } else {
+        s.games = bshare.library.scan_all_games("")
+    }
+}
+
+priv fn refresh_system(mut s: AppState) needs { bshare.platform.WinNative } {
+    s.adapters = bshare.win.list_adapters()
+    if (s.host_ip.is_empty() && !s.adapters.is_empty()) {
+        s.host_ip = s.adapters[0].ip.clone()
+    }
+    s.drives = bshare.win.list_system_drives()
+    s.steam_dirs = bshare.library.detect_steam_dirs(s.drives)
+    s.free_letters = bshare.library.list_free_letters()
+    ensure_free_letter_defaults(mut s)
+    s.data_dir = bshare.win.get_data_dir()
+    s.last_host_ip = bshare.win.reg_get(bshare.protocol.REG_KEY_BSHARE, "LastHostIp")
+    if (!s.cli_connected) {
+        refresh_games_view(mut s)
+    }
+}
+
+priv fn on_msg(
+    mut s: AppState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+    rt_mutex: std.sync.Shared<std.sync.Mutex<bshare.session.RuntimeState>>,
+    host_stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    nbd_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { bshare.platform.WinNative } {
+    match msg {
+        .Tick => {
+            s.tick_count += 1
+            if (s.cli_connected && (s.tick_count % 2) == 0) {
+                bshare.session.read_client_proxy_stats(rt_mutex)
+            }
+            let now = bshare.win.now_ms()
+            let host_nbd_b = nbd_bytes.with { a => a.load(.Relaxed) }
+            rt_mutex.with_mutex { rt =>
+                s.discovered = rt.discovered.clone()
+                s.host_active = rt.host_active
+                s.host_nbd_active = rt.host_nbd_active
+                s.host_nbd_status = rt.host_nbd_status.clone()
+                s.host_invite_code = rt.host_invite_code.clone()
+                s.host_invite_mode = rt.host_invite_mode.clone()
+                s.host_clients = rt.host_clients.clone()
+                s.cli_connected = rt.cli_connected
+                s.cli_host_ip = rt.cli_host_ip.clone()
+                s.cli_mount_letter = rt.cli_mount_letter.clone()
+                s.cli_mount_status = rt.cli_mount_status.clone()
+                s.cli_link_status = rt.cli_link_status.clone()
+                s.telemetry.rtt_ms = rt.rtt_ms
+                s.telemetry.active_clients = rt.host_clients.len()
+                s.telemetry.nbd_active = rt.host_nbd_active
+                if (s.host_active) {
+                    s.telemetry.read_bytes_total = host_nbd_b
+                    s.telemetry.health = if (rt.host_nbd_active) { .Healthy } else { .Degraded }
+                } else if (s.cli_connected) {
+                    s.telemetry.read_bytes_total = rt.read_bytes_total
+                    s.telemetry.write_bytes_total = rt.write_bytes_total
+                    s.telemetry.cache_hits = rt.cache_hits
+                    s.telemetry.cache_misses = rt.cache_misses
+                    s.telemetry.cow_bytes = rt.cow_bytes
+                    s.telemetry.cow_dirty_sectors = rt.cow_sectors
+                    s.telemetry.health = if (rt.proxy_healthy || rt.cli_link_status == "online") { .Healthy } else { .Reconnecting }
+                } else {
+                    s.telemetry.health = .Offline
+                }
+                if (!rt.logs.is_empty()) {
+                    for i in 0..rt.logs.len() {
+                        let lg = rt.logs[i].clone()
+                        s.status_line = lg.text.clone()
+                        s.status_is_err = (lg.level == "ERR")
+                        s.logs.push(move lg)
+                    }
+                    rt.logs.clear()
+                    if (s.logs.len() > 80) {
+                        let kept: Vec<bshare.session.LogLine> = []
+                        for i in (s.logs.len() - 80)..s.logs.len() { kept.push(s.logs[i].clone()) }
+                        s.logs = move kept
+                    }
+                }
+            }
+            s.telemetry.sample(now)
+            cmds.after(std.time.millis(500), .Tick)
+        }
+        .Resize { w, h } => {
+            s.win_w = w
+            s.win_h = h
+        }
+        .SelectTab { idx } => {
+            s.tab = match idx {
+                0 => .Dashboard
+                1 => .Host
+                2 => .Join
+                3 => .Games
+                _ => .Drives
+            }
+        }
+        .RefreshSystem => {
+            refresh_system(mut s)
+            push_ui_log(mut s, "OK", "Refreshed networks, drives, and ${s.games.len()} game(s).")
+        }
+        .SetStatus { text } => {
+            s.status_line = text.clone()
+            s.status_is_err = false
+        }
+        .PickAdapter { ip } => s.host_ip = ip
+        .SetSharePath { path } => s.host_drive = path
+        .BrowseShareFolder => {
+            let p = bshare.win.pick_folder("Select Game Folder to Share")
+            if (!p.is_empty()) {
+                s.host_drive = p
+                refresh_games_view(mut s)
+            }
+        }
+        .BrowseShareVhdx => {
+            let p = bshare.win.pick_file("Select Virtual Hard Disk", "*.vhdx;*.vhd")
+            if (!p.is_empty()) { s.host_drive = p }
+        }
+        .UseSteamDir { path, open_host } => {
+            s.host_drive = path.clone()
+            if (!s.cli_connected) {
+                refresh_games_view(mut s)
+            }
+            if (open_host) {
+                s.tab = .Host
+            }
+            push_ui_log(mut s, "OK", "Selected Steam library: ${path}")
+        }
+        .StartHost => {
+            if (s.host_ip.is_empty()) {
+                push_ui_log(mut s, "ERR", "Choose your Wi-Fi or Ethernet connection first.")
+            } else if (s.host_drive.is_empty()) {
+                push_ui_log(mut s, "ERR", "Pick a game folder or virtual drive first.")
+            } else {
+                s.host_nbd_status = "Starting your share..."
+                rt_mutex.with_mutex { rt =>
+                    rt.host_ip = s.host_ip.clone()
+                    rt.host_drive = s.host_drive.clone()
+                    rt.host_nbd_status = "Starting host export..."
+                    rt.host_start_req = true
+                }
+                s.games = bshare.library.scan_all_games(s.host_drive)
+            }
+        }
+        .StopHost => {
+            host_stop.with { a => a.store(true, .Release) }
+            rt_mutex.with_mutex { rt =>
+                rt.host_active = false
+                rt.host_nbd_active = false
+                rt.host_nbd_status = "Stopping..."
+                rt.host_clients = []
+            }
+            s.host_active = false
+            s.host_nbd_active = false
+            s.host_nbd_status = "Not sharing yet"
+            s.host_invite_code = ""
+            s.host_clients = []
+            push_ui_log(mut s, "INFO", "Stopping share...")
+        }
+        .RefreshInviteCode => {
+            if (s.host_active && !s.host_ip.is_empty()) {
+                let inv = bshare.session.create_invite_code(s.host_ip)
+                rt_mutex.with_mutex { rt =>
+                    rt.local_codes.insert(bshare.protocol.ascii_lower(inv.code), s.host_ip.clone())
+                }
+                s.host_invite_code = inv.code
+                s.host_invite_mode = inv.mode
+                push_ui_log(mut s, "OK", "Generated new invite code.")
+            }
+        }
+        .CopyInviteCode => {
+            let val = if (s.host_invite_code.is_empty()) { s.host_ip } else { s.host_invite_code }
+            let _ = bshare.win.copy_to_clipboard(val)
+            push_ui_log(mut s, "OK", "Copied '${val}' to clipboard.")
+        }
+        .CopyHostIp => {
+            let _ = bshare.win.copy_to_clipboard(s.host_ip)
+            push_ui_log(mut s, "OK", "Copied '${s.host_ip}' to clipboard.")
+        }
+        .KickClient { id } => {
+            rt_mutex.with_mutex { rt =>
+                for i in 0..rt.host_clients.len() {
+                    if (rt.host_clients[i].id == id) {
+                        rt.host_clients[i].kick_requested = true
+                    }
+                }
+            }
+            push_ui_log(mut s, "INFO", "Requested kick for ${id}.")
+        }
+        .SetJoinInput { val } => s.join_input = val
+        .SetMountLetter { val } => s.mount_letter = bshare.protocol.normalize_drive_letter(val) ?? val
+        .StepMountLetter { forward } => {
+            s.mount_letter = bshare.protocol.step_drive_letter(s.mount_letter, s.free_letters, forward)
+        }
+        .ConnectTarget { target } => {
+            let ltr = bshare.protocol.normalize_drive_letter(s.mount_letter) ?? "G:"
+            match bshare.session.connect_client(target, ltr, rt_mutex) {
+                .Ok(note) => {
+                    rt_mutex.with_mutex { rt =>
+                        s.cli_connected = rt.cli_connected
+                        s.cli_host_ip = rt.cli_host_ip.clone()
+                        s.cli_mount_letter = rt.cli_mount_letter.clone()
+                        s.cli_mount_status = rt.cli_mount_status.clone()
+                        s.cli_link_status = rt.cli_link_status.clone()
+                        s.games = rt.cli_games.clone()
+                    }
+                    s.drives = bshare.win.list_system_drives()
+                    s.free_letters = bshare.library.list_free_letters()
+                    push_ui_log(mut s, "OK", note)
+                }
+                .Err(e) => push_ui_log(mut s, "ERR", e)
+            }
+        }
+        .DisconnectClient => {
+            bshare.session.disconnect_client(rt_mutex)
+            s.cli_connected = false
+            s.cli_link_status = "offline"
+            s.cli_mount_status = "Disconnected"
+            s.drives = bshare.win.list_system_drives()
+            s.steam_dirs = bshare.library.detect_steam_dirs(s.drives)
+            s.free_letters = bshare.library.list_free_letters()
+            ensure_free_letter_defaults(mut s)
+            refresh_games_view(mut s)
+            push_ui_log(mut s, "INFO", "Disconnected from host.")
+        }
+        .ForgetLastHost => {
+            let _ = bshare.win.reg_set(bshare.protocol.REG_KEY_BSHARE, "LastHostIp", "")
+            s.last_host_ip = ""
+        }
+        .SetGameSearch { q } => s.game_search = q
+        .ScanGames => {
+            s.steam_dirs = bshare.library.detect_steam_dirs(s.drives)
+            if (!s.cli_connected) {
+                refresh_games_view(mut s)
+            }
+            push_ui_log(mut s, "OK", "Found ${s.games.len()} game(s) across ${s.steam_dirs.len()} Steam folder(s).")
+        }
+        .SyncSteamInfo => {
+            let mapped = bshare.library.refresh_steamcmd_cache(s.games)
+            if (!s.cli_connected) {
+                refresh_games_view(mut s)
+            }
+            push_ui_log(mut s, "OK", "Fetched Steam launch info (${mapped} executable(s) mapped).")
+        }
+        .ToggleAddCustom => s.show_add_custom = !s.show_add_custom
+        .SetCustomName { val } => s.custom_name = val
+        .SetCustomFolder { val } => s.custom_folder = val
+        .BrowseCustomFolder => {
+            let p = bshare.win.pick_folder("Select Custom Game Folder")
+            if (!p.is_empty()) {
+                s.custom_folder = p
+                if (s.custom_exe.is_empty()) {
+                    s.custom_exe = bshare.library.detect_main_exe(s.custom_folder, 0)
+                }
+            }
+        }
+        .SetCustomExe { val } => s.custom_exe = val
+        .BrowseCustomExe => {
+            let p = bshare.win.pick_file_in_dir("Select Game Executable", "*.exe", s.custom_folder)
+            if (!p.is_empty()) { s.custom_exe = p }
+        }
+        .SaveCustomGame => {
+            if (s.custom_name.trim().is_empty() || s.custom_folder.trim().is_empty()) {
+                push_ui_log(mut s, "ERR", "Enter both a Game Name and Folder.")
+            } else {
+                let list = bshare.library.load_custom_games()
+                let id = bshare.steam.make_dir_appid(s.custom_name)
+                let sz = bshare.library.folder_bytes_capped(s.custom_folder, 400)
+                list.push(bshare.steam.GameEntry {
+                    appid: id,
+                    steam_appid: "",
+                    name: s.custom_name.trim(),
+                    installdir: s.custom_folder.trim(),
+                    size_bytes: sz,
+                    size_str: bshare.protocol.format_bytes(sz),
+                    folder_path: s.custom_folder.trim(),
+                    exe_rel: s.custom_exe.trim(),
+                    is_steam: false,
+                    is_custom: true,
+                    running: false,
+                })
+                let _ = bshare.library.save_custom_games(list)
+                s.custom_name = ""
+                s.custom_folder = ""
+                s.custom_exe = ""
+                s.show_add_custom = false
+                refresh_games_view(mut s)
+                push_ui_log(mut s, "OK", "Saved custom game.")
+            }
+        }
+        .RemoveCustomGame { appid } => {
+            let list = bshare.library.load_custom_games()
+            let kept: Vec<bshare.steam.GameEntry> = []
+            for i in 0..list.len() {
+                if (list[i].appid != appid) { kept.push(list[i].clone()) }
+            }
+            let _ = bshare.library.save_custom_games(kept)
+            refresh_games_view(mut s)
+            push_ui_log(mut s, "INFO", "Removed custom game ${appid}.")
+        }
+        .LaunchGame { appid } => {
+            let found = false
+            for i in 0..s.games.len() {
+                if (s.games[i].appid == appid) {
+                    let ok = bshare.library.launch_game(s.games[i])
+                    push_ui_log(mut s, if (ok) { "OK" } else { "ERR" }, if (ok) { "Launched ${s.games[i].name}." } else { "Could not launch ${s.games[i].name}." })
+                    found = true
+                    break
+                }
+            }
+            if (!found) { push_ui_log(mut s, "ERR", "Game not found.") }
+        }
+        .PickGameExe { appid } => {
+            let init_dir = ""
+            let game_idx: Option<u64> = .None
+            for i in 0..s.games.len() {
+                if (s.games[i].appid == appid) {
+                    init_dir = s.games[i].folder_path.clone()
+                    game_idx = .Some(i)
+                    break
+                }
+            }
+            let p = bshare.win.pick_file_in_dir("Select Game Executable", "*.exe", init_dir)
+            if (!p.is_empty()) {
+                let rel = bshare.library.relative_exe_path(init_dir, p)
+                let saved = bshare.library.save_exe_override(appid, rel.clone())
+                if (game_idx is .Some(idx)) {
+                    s.games[idx].exe_rel = rel.clone()
+                }
+                if (saved) {
+                    push_ui_log(mut s, "OK", "Saved executable: ${rel}")
+                } else {
+                    push_ui_log(mut s, "ERR", "Could not save executable to disk (updated for this session).")
+                }
+            }
+        }
+        .OpenGameFolder { path } => {
+            let _ = bshare.win.open_path(path)
+        }
+        .SetSubstFolder { val } => s.subst_folder = val
+        .BrowseSubstFolder => {
+            let p = bshare.win.pick_folder("Select Folder to Map")
+            if (!p.is_empty()) { s.subst_folder = p }
+        }
+        .UseSteamForSubst { path } => {
+            s.subst_folder = path.clone()
+            push_ui_log(mut s, "OK", "Selected Steam games folder for Subst: ${path}")
+        }
+        .SetSubstLetter { val } => s.subst_letter = bshare.protocol.normalize_drive_letter(val) ?? val
+        .StepSubstLetter { forward } => {
+            s.subst_letter = bshare.protocol.step_drive_letter(s.subst_letter, s.free_letters, forward)
+        }
+        .MapSubst => {
+            match bshare.library.map_subst_checked(s.subst_folder, s.subst_letter) {
+                .Ok(dc) => {
+                    s.drives = bshare.win.list_system_drives()
+                    s.free_letters = bshare.library.list_free_letters()
+                    ensure_free_letter_defaults(mut s)
+                    push_ui_log(mut s, "OK", "Mapped ${s.subst_folder} → ${dc}\\")
+                }
+                .Err(e) => push_ui_log(mut s, "ERR", e)
+            }
+        }
+        .UnmapSubst { letter } => {
+            match bshare.library.unmap_subst_checked(letter) {
+                .Ok(dc) => {
+                    s.drives = bshare.win.list_system_drives()
+                    s.free_letters = bshare.library.list_free_letters()
+                    ensure_free_letter_defaults(mut s)
+                    push_ui_log(mut s, "INFO", "Unmapped ${dc}\\")
+                }
+                .Err(e) => push_ui_log(mut s, "ERR", e)
+            }
+        }
+        .SetVhdxPath { val } => s.vhdx_path = val
+        .BrowseVhdxOutFolder => {
+            let p = bshare.win.pick_folder("Select Folder for New .VHDX File")
+            if (!p.is_empty()) {
+                let lbl = if (s.vhdx_label.trim().is_empty()) { "LanHareGames" } else { s.vhdx_label.trim() }
+                s.vhdx_path = bshare.win.join_win(p, "${lbl}.vhdx")
+            }
+        }
+        .SetVhdxSize { val } => s.vhdx_size = val
+        .SetVhdxUnit { idx } => {
+            let next_unit = if (idx == 0) { VhdxUnit.MB } else { VhdxUnit.GB }
+            if (next_unit != s.vhdx_unit) {
+                let cur = std.num.parse_u64(s.vhdx_size.trim()) catch { _ => 0 }
+                if (next_unit == .MB && cur >= 1 && cur <= 4096) {
+                    s.vhdx_size = "${cur * 1024}"
+                } else if (next_unit == .GB && cur >= 1024) {
+                    s.vhdx_size = "${cur / 1024}"
+                }
+                s.vhdx_unit = next_unit
+            }
+        }
+        .SetVhdxLabel { val } => s.vhdx_label = val
+        .SetVhdxLetter { val } => s.vhdx_letter = bshare.protocol.normalize_drive_letter(val) ?? val
+        .StepVhdxLetter { forward } => {
+            s.vhdx_letter = bshare.protocol.step_drive_letter(s.vhdx_letter, s.free_letters, forward)
+        }
+        .CreateVhdx => {
+            let is_mb = (s.vhdx_unit == .MB)
+            let amount = std.num.parse_u64(s.vhdx_size.trim()) catch { _ => 0 }
+            match bshare.library.create_vhdx(s.vhdx_path, amount, is_mb, s.vhdx_label, s.vhdx_letter) {
+                .Ok(p) => {
+                    s.drives = bshare.win.list_system_drives()
+                    s.free_letters = bshare.library.list_free_letters()
+                    ensure_free_letter_defaults(mut s)
+                    let unit_s = if (is_mb) { "MB" } else { "GB" }
+                    push_ui_log(mut s, "OK", "Created ${amount} ${unit_s} virtual disk: ${p}")
+                }
+                .Err(e) => push_ui_log(mut s, "ERR", e)
+            }
+        }
+        .SetAttachVhdxPath { val } => s.attach_vhdx_path = val
+        .BrowseAttachVhdx => {
+            let p = bshare.win.pick_file("Select Existing .VHD / .VHDX", "*.vhdx;*.vhd")
+            if (!p.is_empty()) { s.attach_vhdx_path = p }
+        }
+        .AttachVhdx => {
+            match bshare.library.attach_vhdx(s.attach_vhdx_path, s.vhdx_letter) {
+                .Ok(p) => {
+                    s.drives = bshare.win.list_system_drives()
+                    s.free_letters = bshare.library.list_free_letters()
+                    ensure_free_letter_defaults(mut s)
+                    push_ui_log(mut s, "OK", "Mounted ${p}")
+                }
+                .Err(e) => push_ui_log(mut s, "ERR", e)
+            }
+        }
+        .SetDataDir { val } => s.data_dir = val
+        .BrowseDataDir => {
+            let p = bshare.win.pick_folder("Select BShare Data Directory")
+            if (!p.is_empty()) { s.data_dir = p }
+        }
+        .SaveDataDir => {
+            if (bshare.win.set_data_dir(s.data_dir)) {
+                push_ui_log(mut s, "OK", "Saved Data Directory: ${s.data_dir}")
+            } else {
+                push_ui_log(mut s, "ERR", "Failed to save Data Directory.")
+            }
+        }
+        .ResetCowCache => {
+            let _ = bshare.session.reset_cow_cache()
+            s.telemetry.reset_counters()
+            s.telemetry.cow_bytes = 0
+            s.telemetry.cow_dirty_sectors = 0
+            push_ui_log(mut s, "OK", "Temporary game cache cleared.")
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let args = provide { std.sys.Host } { std.os.args() }
+    if (args.len() >= 6 && args[0] == "--iscsi-proxy") {
+        let port = std.num.parse_u64(args[4]) catch { _ => 3260 }
+        return provide { bshare.platform.WinNative } {
+            bshare.proxy.run_proxy(args[1], args[2], args[3], port.to_u16(), args[5])
+        }
+    }
+
+    provide { std.tasks.PoolTasks, ui.WindowHost, bshare.platform.WinNative } {
+        let rt_mutex = std.sync.Shared.new_mutex(bshare.session.RuntimeState.new())
+        let host_stop = std.sync.Shared.new_atomic<bool>(false)
+        let nbd_bytes = std.sync.Shared.new_atomic<u64>(0)
+        let nbd_reqs = std.sync.Shared.new_atomic<u64>(0)
+
+        let init = AppState {}
+        refresh_system(mut init)
+        push_ui_log(mut init, "INFO", "LanHare is ready! Found ${init.steam_dirs.len()} Steam folder(s) and ${init.games.len()} game(s).")
+
+        let exit_code = scope {
+            let disc = fork {
+                bshare.session.discovery_loop(rt_mutex.share())
+            }
+            let sup = fork {
+                bshare.session.host_supervisor_loop(
+                    rt_mutex.share(),
+                    host_stop.share(),
+                    nbd_bytes.share(),
+                    nbd_reqs.share(),
+                )
+            }
+
+            let win_spec = ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.app.Size.new(1240.0, 780.0),
+                    min: .Some(ui.app.Size.new(1020.0, 640.0)),
+                    toolbar: .Unified { sidebar_w: 0.0 },
+                },
+                theme: .Dark,
+            }
+
+            let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+            defer runner.close()
+            let opened = false
+            let icon_set = false
+            let tick_armed = false
+            let last_tb_w: f32 = 0.0
+            let last_tb_h: f32 = 0.0
+            let last_tb_mode: u8 = 99
+            let rc: u8 = 0
+            while (runner.next(
+                mut init,
+                |_s, mut sh| { sh.window_with(ui.app.MAIN, "LanHare", win_spec) },
+                |_id, s, mut v| { draw_app(s, mut v) },
+                |mut s, move msg, mut cmds| { on_msg(mut s, move msg, mut cmds, rt_mutex, host_stop, nbd_bytes) },
+            )) {
+                if (!opened) {
+                    if (!runner.is_open(ui.app.MAIN)) {
+                        rc = 2
+                        break
+                    }
+                    opened = true
+                }
+                if (runner.is_open(ui.app.MAIN)) {
+                    let hwnd = runner.window_handle(ui.app.MAIN)
+                    if (!icon_set && hwnd != 0) {
+                        icon_set = true
+                        let _ = bshare.platform.WinNative.set_lanhare_icon(hwnd)
+                    }
+                    if (runner.window(ui.app.MAIN) is .Some(info)) {
+                        let cur_w = info.w
+                        let cur_h = info.h
+                        let g_digits: f32 = if (init.games.len() >= 100) { 20.0 } else if (init.games.len() >= 10) { 10.0 } else { 0.0 }
+                        let cur_mode: u8 = if (init.host_active) { 2 } else if (init.cli_connected) { 1 } else { 0 }
+                        let size_changed = (cur_w != last_tb_w || cur_h != last_tb_h)
+                        if ((size_changed || cur_mode != last_tb_mode) && cur_w > 300.0 && cur_h > 200.0) {
+                            last_tb_w = cur_w
+                            last_tb_h = cur_h
+                            last_tb_mode = cur_mode
+                            // Left HTCLIENT covers entire brand + borderless nav tabs (x = 0 .. left_w)
+                            let left_w: f32 = 424.0 + g_digits
+                            // Right HTCLIENT covers status pills + Refresh + edge (x = right_x .. cur_w)
+                            let right_cluster_w: f32 = if (cur_mode == 2) {
+                                285.0
+                            } else if (cur_mode == 1) {
+                                285.0
+                            } else {
+                                216.0
+                            }
+                            let right_total_w = CAPTION_RESERVED_PT + right_cluster_w
+                            let right_x = if (cur_w > right_total_w) {
+                                cur_w - right_total_w
+                            } else {
+                                left_w
+                            }
+                            let _ = bshare.platform.WinNative.set_unified_titlebar(
+                                hwnd,
+                                NAVBAR_HEIGHT_PT,
+                                cur_w,
+                                0.0,
+                                left_w,
+                                right_x,
+                                cur_w - right_x,
+                            )
+                            if (size_changed) {
+                                let _ = runner.send(mut init, ui.app.MAIN, .Resize { w: cur_w, h: cur_h }, |mut s, move msg, mut cmds| {
+                                    on_msg(mut s, move msg, mut cmds, rt_mutex, host_stop, nbd_bytes)
+                                })
+                            }
+                        }
+                    }
+                }
+                if (!tick_armed && runner.is_open(ui.app.MAIN)) {
+                    tick_armed = true
+                    let _ = runner.send(mut init, ui.app.MAIN, .Tick, |mut s, move msg, mut cmds| {
+                        on_msg(mut s, move msg, mut cmds, rt_mutex, host_stop, nbd_bytes)
+                    })
+                }
+            }
+
+            host_stop.with { a => a.store(true, .Release) }
+            rt_mutex.with_mutex { rt =>
+                rt.app_stopping = true
+            }
+            std.tasks.Task.join_ok(move disc)
+            std.tasks.Task.join_ok(move sup)
+            rc
+        }
+        std.sync.Shared.release_mutex(move rt_mutex)
+        std.sync.Shared.release_atomic(move host_stop)
+        std.sync.Shared.release_atomic(move nbd_bytes)
+        std.sync.Shared.release_atomic(move nbd_reqs)
+        exit_code
+    }
+}

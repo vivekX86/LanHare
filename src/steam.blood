@@ -1,0 +1,493 @@
+namespace bshare.steam
+
+pub struct GameEntry {
+    pub appid: str
+    pub steam_appid: str
+    pub name: str
+    pub installdir: str
+    pub size_bytes: u64 = 0
+    pub size_str: str
+    pub folder_path: str
+    pub exe_rel: str
+    pub is_steam: bool = true
+    pub is_custom: bool = false
+    pub running: bool = false
+}
+
+pub struct QuotedPair {
+    pub key: str
+    pub val: str
+}
+
+/// Finds the next unescaped `"` character at or after `start`.
+pub fn find_unescaped_quote(s: str, start: u64) -> Option<u64> {
+    let i = start
+    while (i < s.len()) {
+        if (s.byte(i) == '"') {
+            let bs: u64 = 0
+            let j = i
+            while (j > start && s.byte(j - 1) == '\\') {
+                bs += 1
+                j -= 1
+            }
+            if ((bs & 1) == 0) {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Strips a UTF-8 BOM if present at the beginning of a line.
+pub fn strip_bom(line: str) -> str {
+    if (line.len() >= 3 && line.byte(0) == 0xEF && line.byte(1) == 0xBB && line.byte(2) == 0xBF) {
+        return line[3..line.len()].clone()
+    }
+    line.clone()
+}
+
+/// Extracts a `"key"  "value"` pair from one VDF/ACF line.
+pub fn extract_quoted_pair(raw_line: str) -> Option<QuotedPair> {
+    let line = strip_bom(raw_line)
+    let .Some(q1) = find_unescaped_quote(line, 0) else { return .None }
+    let .Some(q2) = find_unescaped_quote(line, q1 + 1) else { return .None }
+    let key = line[(q1 + 1)..q2].clone()
+    let .Some(q3) = find_unescaped_quote(line, q2 + 1) else { return .None }
+    let .Some(q4) = find_unescaped_quote(line, q3 + 1) else { return .None }
+    let val = line[(q3 + 1)..q4].clone()
+    .Some(QuotedPair { key, val })
+}
+
+/// Updates VDF brace nesting depth ignoring braces inside quoted strings.
+pub fn update_vdf_depth(line: str, mut depth: i32) {
+    let in_quotes = false
+    let i: u64 = 0
+    while (i < line.len()) {
+        let c = line.byte(i)
+        if (c == '\\' && in_quotes && i + 1 < line.len()) {
+            i += 2
+            continue
+        }
+        if (c == '"') {
+            in_quotes = !in_quotes
+        } else if (!in_quotes) {
+            if (c == '{') { depth += 1 }
+            else if (c == '}' && depth > 0) { depth -= 1 }
+        }
+        i += 1
+    }
+}
+
+/// Extracts the first top-level (depth == 1) value for `key` (case-insensitive) from VDF/ACF text.
+pub fn extract_vdf_value(content: str, target_key: str) -> str {
+    let depth: i32 = 0
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let raw = lines[i]
+        let line = if (raw.ends_with("\r")) { raw[0..(raw.len() - 1)].clone() } else { raw.clone() }
+        let prev_depth = depth
+        update_vdf_depth(line, mut depth)
+        if (prev_depth != 1) { continue }
+        if (extract_quoted_pair(line) is .Some(pair)) {
+            if (bshare.protocol.equals_ci(pair.key, target_key)) {
+                return pair.val
+            }
+        }
+    }
+    ""
+}
+
+/// Parses key fields from a Steam `appmanifest_<appid>.acf` file.
+pub fn parse_appmanifest(content: str) -> Option<GameEntry> {
+    let appid = extract_vdf_value(content, "appid")
+    let name = extract_vdf_value(content, "name")
+    if (appid.is_empty() || name.is_empty()) { return .None }
+    let installdir = extract_vdf_value(content, "installdir")
+    let size_s = extract_vdf_value(content, "SizeOnDisk")
+    let size_bytes = std.num.parse_u64(size_s) catch { _ => 0 }
+    .Some(GameEntry {
+        appid: appid.clone(),
+        steam_appid: appid,
+        name,
+        installdir,
+        size_bytes,
+        size_str: bshare.protocol.format_bytes(size_bytes),
+        folder_path: "",
+        exe_rel: "",
+        is_steam: true,
+        is_custom: false,
+        running: false,
+    })
+}
+
+/// Patches `libraryfolder.vdf` so `"launcher"` points to the client's local `steam.exe`.
+pub fn patch_libraryfolder_vdf(raw_vdf: str, client_steam_exe: str) -> str {
+    let out: Vec<str> = []
+    let replaced = false
+    let depth: i32 = 0
+    let close_idx: Option<u64> = .None
+    let lines = raw_vdf.lines()
+    for i in 0..lines.len() {
+        let raw = lines[i]
+        let line = if (raw.ends_with("\r")) { raw[0..(raw.len() - 1)].clone() } else { raw.clone() }
+        if (i == 0) { line = strip_bom(line) }
+        let prev_depth = depth
+        update_vdf_depth(line, mut depth)
+
+        if (prev_depth == 1 && extract_quoted_pair(line) is .Some(pair) && bshare.protocol.equals_ci(pair.key, "launcher")) {
+            out.push("\t\"launcher\"\t\t\"${client_steam_exe}\"")
+            replaced = true
+        } else {
+            if (prev_depth == 1 && depth == 0 && line.contains("}")) {
+                close_idx = .Some(out.len())
+            }
+            out.push(line)
+        }
+    }
+    if (!replaced) {
+        let ins = "\t\"launcher\"\t\t\"${client_steam_exe}\""
+        match close_idx {
+            .Some(idx) => {
+                let rebuilt: Vec<str> = []
+                for j in 0..out.len() {
+                    if (j == idx) { rebuilt.push(ins.clone()) }
+                    rebuilt.push(out[j].clone())
+                }
+                out = move rebuilt
+            }
+            .None => out.push(ins)
+        }
+    }
+    let res = std.bytes.Bytes.new()
+    for i in 0..out.len() {
+        res.push_str(out[i])
+        res.push_str("\r\n")
+    }
+    res.to_str() catch { _ => "" }
+}
+
+/// Patches `appmanifest_*.acf`: forces `StateFlags = 4` (Fully Installed), zeroes `StagingSize`/`UpdateResult`,
+/// updates `LauncherPath`, and preserves the client's `LastPlayed` & `LastOwner` when `buildid` matches.
+pub fn patch_appmanifest_acf(host_acf: str, existing_client_acf: str, client_steam_exe_double: str) -> str {
+    let host_build = extract_vdf_value(host_acf, "buildid")
+    let host_owner = extract_vdf_value(host_acf, "LastOwner")
+    let cli_build = extract_vdf_value(existing_client_acf, "buildid")
+    let cli_last_played = extract_vdf_value(existing_client_acf, "LastPlayed")
+    let cli_last_owner = extract_vdf_value(existing_client_acf, "LastOwner")
+
+    let use_client_base = !existing_client_acf.is_empty() && !host_build.is_empty() && host_build == cli_build
+    let source = if (use_client_base) { existing_client_acf } else { host_acf }
+
+    let out: Vec<str> = []
+    let updated_launcher = false
+    let updated_state = false
+    let depth: i32 = 0
+    let close_idx: Option<u64> = .None
+    let lines = source.lines()
+
+    for i in 0..lines.len() {
+        let raw = lines[i]
+        let line = if (raw.ends_with("\r")) { raw[0..(raw.len() - 1)].clone() } else { raw.clone() }
+        if (i == 0) { line = strip_bom(line) }
+        let prev_depth = depth
+        update_vdf_depth(line, mut depth)
+
+        if (prev_depth == 1 && extract_quoted_pair(line) is .Some(pair)) {
+            if (bshare.protocol.equals_ci(pair.key, "LauncherPath")) {
+                out.push("\t\"LauncherPath\"\t\t\"${client_steam_exe_double}\"")
+                updated_launcher = true
+                continue
+            }
+            if (bshare.protocol.equals_ci(pair.key, "StateFlags")) {
+                out.push("\t\"StateFlags\"\t\t\"4\"")
+                updated_state = true
+                continue
+            }
+            if (bshare.protocol.equals_ci(pair.key, "StagingSize") || bshare.protocol.equals_ci(pair.key, "UpdateResult")) {
+                out.push("\t\"${pair.key}\"\t\t\"0\"")
+                continue
+            }
+            if (bshare.protocol.equals_ci(pair.key, "LastOwner")) {
+                let keep_owner = if (!cli_last_owner.is_empty() && cli_last_owner != "0" && cli_last_owner != host_owner) {
+                    cli_last_owner
+                } else {
+                    "0"
+                }
+                out.push("\t\"LastOwner\"\t\t\"${keep_owner}\"")
+                continue
+            }
+            if (!use_client_base && !existing_client_acf.is_empty() && bshare.protocol.equals_ci(pair.key, "LastPlayed") && !cli_last_played.is_empty() && cli_last_played != "0") {
+                out.push("\t\"LastPlayed\"\t\t\"${cli_last_played}\"")
+                continue
+            }
+        }
+        if (prev_depth == 1 && depth == 0 && line.contains("}")) {
+            close_idx = .Some(out.len())
+        }
+        out.push(line)
+    }
+
+    let extra: Vec<str> = []
+    if (!updated_launcher) {
+        extra.push("\t\"LauncherPath\"\t\t\"${client_steam_exe_double}\"")
+    }
+    if (!updated_state) {
+        extra.push("\t\"StateFlags\"\t\t\"4\"")
+    }
+    if (!extra.is_empty()) {
+        match close_idx {
+            .Some(idx) => {
+                let rebuilt: Vec<str> = []
+                for j in 0..out.len() {
+                    if (j == idx) {
+                        for k in 0..extra.len() { rebuilt.push(extra[k].clone()) }
+                    }
+                    rebuilt.push(out[j].clone())
+                }
+                out = move rebuilt
+            }
+            .None => {
+                for k in 0..extra.len() { out.push(extra[k].clone()) }
+            }
+        }
+    }
+
+    let res = std.bytes.Bytes.new()
+    for i in 0..out.len() {
+        res.push_str(out[i])
+        res.push_str("\r\n")
+    }
+    res.to_str() catch { _ => "" }
+}
+
+/// Generates a stable ID (`dir:<slug>`) for non-Steam and custom shared game folders.
+pub fn make_dir_appid(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("dir:")
+    let last_us = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if (is_alnum) {
+            let lc = if (c >= 'A' && c <= 'Z') { c + 32 } else { c }
+            out.push_byte(lc)
+            last_us = false
+        } else if ((c == ' ' || c == '-' || c == '_') && !last_us) {
+            out.push_byte('_')
+            last_us = true
+        }
+    }
+    if (out.len() <= 4) {
+        out.push_str("game")
+    }
+    out.to_str() catch { _ => "dir:game" }
+}
+
+/// Skips internal Windows/Steam metadata folders when scanning non-Steam game roots.
+pub fn should_skip_nonsteam_subdir(name: str) -> bool {
+    if (name.is_empty() || name.starts_with(".") || name.starts_with("$")) { return true }
+    let low = bshare.protocol.ascii_lower(name)
+    low == "steamapps" || low == "steamlibrary" || low == "steam" || low == "system volume information" || low == "_backing"
+}
+
+/// Escapes backslashes for Steam VDF values (`C:\Program Files` -> `C:\\Program Files`).
+pub fn double_escape_path(p: str) -> str {
+    p.replace("\\", "\\\\")
+}
+
+/// Unescapes a Steam VDF path (`C:\\SteamLibrary` or `c:/steam` -> `C:\SteamLibrary`).
+pub fn unescape_vdf_path(raw: str) -> str {
+    let s = raw.trim()
+    if (s.is_empty()) { return "" }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while (i < s.len()) {
+        let c = s.byte(i)
+        if (c == '\\' && i + 1 < s.len()) {
+            let nxt = s.byte(i + 1)
+            if (nxt == '\\') {
+                out.push_byte('\\')
+                i += 2
+                continue
+            }
+            if (nxt == '"') {
+                out.push_byte('"')
+                i += 2
+                continue
+            }
+        }
+        if (c == '/') {
+            out.push_byte('\\')
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    let dec = out.to_str() catch { _ => "" }
+    let end = dec.len()
+    while (end > 3 && dec.byte(end - 1) == '\\') {
+        end -= 1
+    }
+    dec[0..end].clone()
+}
+
+priv fn is_numeric_key(s: str) -> bool {
+    if (s.is_empty()) { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c < '0' || c > '9') { return false }
+    }
+    true
+}
+
+priv fn push_unique_path_ci(mut list: Vec<str>, cand: str) {
+    let clean = unescape_vdf_path(cand)
+    if (clean.is_empty()) { return }
+    for i in 0..list.len() {
+        if (bshare.protocol.equals_ci(list[i], clean)) { return }
+    }
+    list.push(clean)
+}
+
+/// Parses Steam `libraryfolders.vdf` (both modern nested `"path"` entries and legacy flat numeric entries).
+pub fn parse_libraryfolders_vdf(content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: i32 = 0
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let raw = lines[i]
+        let line = if (raw.ends_with("\r")) { raw[0..(raw.len() - 1)].clone() } else { raw.clone() }
+        if (i == 0) { line = strip_bom(line) }
+        let prev_depth = depth
+        update_vdf_depth(line, mut depth)
+        if (extract_quoted_pair(line) is .Some(pair)) {
+            if (prev_depth == 2 && bshare.protocol.equals_ci(pair.key, "path")) {
+                push_unique_path_ci(mut out, pair.val)
+            } else if (prev_depth == 1 && is_numeric_key(pair.key)) {
+                if (pair.val.contains("\\") || pair.val.contains("/") || pair.val.contains(":")) {
+                    push_unique_path_ci(mut out, pair.val)
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Serializes custom non-Steam games list as compact newline-delimited JSON records.
+pub fn encode_custom_games_json(games: [GameEntry]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    let first = true
+    for i in 0..games.len() {
+        let g = games[i]
+        if (!g.is_custom) { continue }
+        if (!first) { b.push_byte(',') }
+        first = false
+        b.push_str("{\"appid\":\"")
+        b.push_str(bshare.protocol.json_escape(g.appid))
+        b.push_str("\",\"name\":\"")
+        b.push_str(bshare.protocol.json_escape(g.name))
+        b.push_str("\",\"folder\":\"")
+        b.push_str(bshare.protocol.json_escape(g.folder_path))
+        b.push_str("\",\"exe_rel\":\"")
+        b.push_str(bshare.protocol.json_escape(g.exe_rel))
+        b.push_str("\",\"size_bytes\":")
+        b.push_u64(g.size_bytes)
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+    b.to_str() catch { _ => "[]" }
+}
+
+/// Returns true for Steamworks Common Redistributables, runtimes, and non-game Steam tools.
+pub fn is_steam_redistributable(appid: str, name: str) -> bool {
+    if (appid == "228980" || appid == "1070560" || appid == "1391110" ||
+        appid == "1628350" || appid == "1493710" || appid == "2180100" ||
+        appid == "2805730") {
+        return true
+    }
+    let low = bshare.protocol.ascii_lower(name)
+    low.contains("common redistributables") ||
+        low.contains("steamworks shared") ||
+        low.contains("steam linux runtime") ||
+        low.starts_with("proton ") ||
+        low.contains("directx") ||
+        low.contains("vcredist")
+}
+
+/// Returns true if the `api.steamcmd.net/v1/info/<appid>` payload marks this app as a non-game tool/config/driver.
+pub fn is_steamcmd_non_game(json: str, appid: str) -> bool {
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    let t = try {
+        cur.field("data")?.field(appid)?.field("common")?.field("type")?.as_str()?
+    } catch { _ => "" }
+    if (t.is_empty()) { return false }
+    let low = bshare.protocol.ascii_lower(t)
+    low == "tool" || low == "config" || low == "driver" || low == "media" || low == "music" || low == "dlc"
+}
+
+/// Extracts the best Windows default launch executable from `https://api.steamcmd.net/v1/info/<appid>` JSON.
+pub fn extract_steamcmd_launch_exe(json: str, appid: str) -> Option<str> {
+    let root = std.json.Cursor.new(std.bytes.of_str(json))
+    let launch = try {
+        root.field("data")?.field(appid)?.field("config")?.field("launch")?
+    } catch { _ => return .None }
+
+    let best_exe = ""
+    let best_score: i32 = -1
+    for idx in 0..16 {
+        let key = "${idx}"
+        let ent = try { launch.field(key)? } catch { _ => continue }
+        let exe = try { ent.field("executable")?.as_str()? } catch { _ => "" }
+        if (exe.is_empty()) { continue }
+        let exe_win = exe.replace("/", "\\")
+        let exe_low = bshare.protocol.ascii_lower(exe_win)
+        if (!exe_low.ends_with(".exe")) { continue }
+
+        let ltype = bshare.protocol.ascii_lower(try { ent.field("type")?.as_str()? } catch { _ => "" })
+        if (ltype == "server" || ltype == "editor" || ltype == "manual" || ltype == "vr") { continue }
+
+        let oslist = ""
+        let osarch = ""
+        let realm = ""
+        let betakey = ""
+        let ownsdlc = ""
+        if ((try { ent.field("config")? }).ok() is .Some(cfg)) {
+            oslist = bshare.protocol.ascii_lower(try { cfg.field("oslist")?.as_str()? } catch { _ => "" })
+            osarch = try { cfg.field("osarch")?.as_str()? } catch { _ => "" }
+            realm = bshare.protocol.ascii_lower(try { cfg.field("realm")?.as_str()? } catch { _ => "" })
+            betakey = try { cfg.field("betakey")?.as_str()? } catch { _ => "" }
+            ownsdlc = try { cfg.field("ownsdlc")?.as_str()? } catch { _ => "" }
+        }
+        if (!oslist.is_empty() && !oslist.contains("windows")) { continue }
+        if (!betakey.is_empty()) { continue }
+        if (!ownsdlc.is_empty()) { continue }
+        if (realm == "steamchina") { continue }
+
+        let score: i32 = 10
+        if (ltype.is_empty() || ltype == "default" || ltype == "none") { score += 100 }
+        if (osarch == "64") { score += 20 }
+        if (realm == "steamglobal") { score += 10 }
+        if (score > best_score) {
+            best_score = score
+            best_exe = exe_win
+        }
+    }
+    if (best_exe.is_empty()) { .None } else { .Some(best_exe) }
+}
+
+/// Parses a `key|value` or tab-separated `key\tvalue` override line (compatible with LanHare's `exe_overrides.txt`).
+pub fn parse_kv_line(line: str) -> Option<QuotedPair> {
+    let s = line.trim()
+    if (s.is_empty()) { return .None }
+    let sep_opt: Option<u64> = match (try s.find("|")).ok() {
+        .Some(i) => .Some(i)
+        .None => (try s.find("\t")).ok()
+    }
+    let .Some(sep) = sep_opt else { return .None }
+    let k = s[0..sep].clone().trim()
+    let v = s[(sep + 1)..s.len()].clone().trim()
+    if (k.is_empty()) { return .None }
+    .Some(QuotedPair { key: k, val: v })
+}

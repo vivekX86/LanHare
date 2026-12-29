@@ -1,0 +1,27 @@
+Package {
+    name: "bshare"
+    version: "0.1.0"
+    entry: "bshare.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["bsw_*"]
+        common: Link {
+            include_dirs: ["native"]
+        }
+        windows: Link {
+            c_sources: ["native/bshare_win.c"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c11", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            libs: ["ws2_32", "iphlpapi", "winhttp", "advapi32", "shell32", "ole32", "oleaut32", "uuid", "comdlg32", "user32", "shlwapi"]
+        }
+    }
+    windows: Windows {
+        product: "LanHare"
+        description: "LanHare - Fast LAN Game & Drive Sharing"
+        company: "LanHare"
+        copyright: "LanHare"
+    }
+}

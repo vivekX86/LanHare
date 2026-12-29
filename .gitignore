@@ -1,0 +1,35 @@
+# Build outputs & local binaries
+bin/
+build/
+dist/
+target/
+out/
+.blood/
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.o
+*.pdb
+*.ilk
+
+# Local runtime / cache data
+*_Data/
+cow_data.bin
+cow_index.bin
+steamcmd_cache.txt
+exe_overrides.txt
+custom_games.json
+
+# Logs & temporary files
+*.log
+*.tmp
+tmp_*
+
+# IDE / OS noise
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store

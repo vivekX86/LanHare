@@ -1,0 +1,276 @@
+namespace bshare.tests
+
+test "protocol ipv4 and lan code roundtrip" {
+    assert bshare.protocol.is_valid_ipv4("192.168.1.42")
+    assert bshare.protocol.is_valid_ipv4("10.21.46.18:9000")
+    assert bshare.protocol.is_valid_ipv4("localhost")
+    assert !bshare.protocol.is_valid_ipv4("999.1.1.1")
+    assert !bshare.protocol.is_valid_ipv4("not-an-ip")
+
+    let .Some(code) = bshare.protocol.encode_lan_code("192.168.1.42") else {
+        assert false
+        return
+    }
+    let .Some(decoded) = bshare.protocol.decode_lan_code(code) else {
+        assert false
+        return
+    }
+    assert decoded == "192.168.1.42"
+    assert bshare.protocol.decode_lan_code(bshare.protocol.ascii_upper(code)) == .Some("192.168.1.42")
+    assert bshare.protocol.decode_lan_code("!!") == .None
+}
+
+test "protocol control framing and base64" {
+    let line = bshare.protocol.format_hello("GAMING-RIG", "H:")
+    assert line == "HELLO|GAMING-RIG|H:|1.0.12"
+    match bshare.protocol.parse_control_line(line) {
+        .Hello { info } => {
+            assert info.hostname == "GAMING-RIG"
+            assert info.mount_letter == "H:"
+            assert info.version == "1.0.12"
+        }
+        _ => assert false
+    }
+    assert bshare.protocol.parse_control_line("PING") == .Ping
+    assert bshare.protocol.parse_control_line("PONG") == .Pong
+    assert bshare.protocol.parse_control_line("BYE") == .Bye
+    assert bshare.protocol.parse_control_line("HOST_STOP") == .HostStop
+    assert bshare.protocol.parse_control_line("KICK") == .Kick
+    match bshare.protocol.parse_control_line("WELCOME_JSON {\"ok\":true}") {
+        .Welcome { json } => assert json == "{\"ok\":true}"
+        _ => assert false
+    }
+
+    let raw = std.bytes.of_str("BShare over LAN!")
+    let enc = bshare.protocol.base64_encode(raw)
+    let dec = bshare.protocol.base64_decode(enc)
+    assert dec.to_str()? == "BShare over LAN!"
+    assert bshare.protocol.format_bytes(1_073_741_824 * 2 + 536_870_912) == "2.5 GB"
+    assert bshare.protocol.format_rate(1_048_576 * 12) == "12.0 MB/s"
+    assert bshare.protocol.sanitize_host_key("10.0.0.5:9000") == "10_0_0_5_9000"
+}
+
+test "discovery beacon roundtrip and pruning" {
+    let beacon = bshare.discovery.BeaconPayload {
+        name: "HOST-PC",
+        ip: "192.168.1.50",
+        drive: "E:\\SteamLibrary",
+        game_count: 7,
+        nbd_active: true,
+    }
+    let json = bshare.discovery.encode_beacon(beacon)
+    let .Some(peer) = bshare.discovery.decode_beacon(std.bytes.of_str(json), "192.168.1.99", 5000) else {
+        assert false
+        return
+    }
+    assert peer.name == "HOST-PC"
+    assert peer.ip == "192.168.1.50"
+    assert peer.game_count == 7
+    assert peer.nbd_active
+    assert peer.control_port == 9000
+    assert peer.nbd_port == 10809
+
+    let peers: Vec<bshare.discovery.DiscoveredPeer> = []
+    assert bshare.discovery.upsert_peer(mut peers, move peer)
+    assert peers.len() == 1
+    let peer2 = bshare.discovery.DiscoveredPeer {
+        name: "HOST-PC",
+        ip: "192.168.1.50",
+        drive: "E:\\SteamLibrary",
+        game_count: 8,
+        nbd_active: true,
+        version: "0.1.0",
+        last_seen_ms: 8000,
+    }
+    assert !bshare.discovery.upsert_peer(mut peers, move peer2)
+    assert peers.len() == 1
+    assert peers[0].game_count == 8
+
+    bshare.discovery.prune_stale_peers(mut peers, 20_000)
+    assert peers.is_empty()
+}
+
+test "telemetry throughput and cache hit rate" {
+    let t = bshare.telemetry.Telemetry.new()
+    t.sample(1000)
+    t.read_bytes_total = 10_485_760 // 10 MiB in 1s
+    t.cache_hits = 9
+    t.cache_misses = 1
+    t.sample(2000)
+    assert t.current_bps == 10_485_760
+    assert t.peak_bps == 10_485_760
+    assert t.hit_rate_pct() == 90
+    assert t.samples_kbps[bshare.telemetry.SPARKLINE_LEN - 1] == 10_240
+}
+
+test "nbd synthetic mbr and framing" {
+    let mbr = bshare.nbd.build_synthetic_mbr(1024 * 512)
+    assert mbr.len() == 512
+    assert mbr[440] == 'L' && mbr[441] == 'A' && mbr[442] == 'N' && mbr[443] == 'H'
+    assert mbr[450] == 0x07
+    assert mbr[510] == 0x55 && mbr[511] == 0xAA
+    // Start LBA = 2048 (0x00000800 LE)
+    assert mbr[454] == 0x00 && mbr[455] == 0x08 && mbr[456] == 0x00 && mbr[457] == 0x00
+    // Length = 1024 (0x00000400 LE)
+    assert mbr[458] == 0x00 && mbr[459] == 0x04 && mbr[460] == 0x00 && mbr[461] == 0x00
+
+    let greet = bshare.nbd.encode_server_greeting()
+    assert greet.len() == 18
+    assert bshare.nbd.rd_be64(greet, 8) == bshare.nbd.OPT_MAGIC
+
+    let hdr = bshare.nbd.encode_reply_header(0, 0x0102_0304_0506_0708)
+    assert hdr.len() == 16
+    assert bshare.nbd.rd_be32(hdr, 0) == bshare.nbd.RPL_MAGIC
+    assert bshare.nbd.rd_be64(hdr, 8) == 0x0102_0304_0506_0708
+
+    let exp = bshare.nbd.encode_info_export(1_048_576 + 512)
+    assert exp.len() == 12
+    assert bshare.nbd.rd_be16(exp, 0) == 0
+    assert bshare.nbd.rd_be64(exp, 2) == 1_048_576 + 512
+}
+
+test "iscsi cdb decode, kv parse, and cow idx roundtrip" {
+    assert bshare.iscsi.padded_len(1) == 4
+    assert bshare.iscsi.padded_len(4) == 4
+    assert bshare.iscsi.padded_len(5) == 8
+
+    let cdb10 = Vec.filled<u8>(16, 0)
+    cdb10[0] = 0x28 // READ(10)
+    bshare.iscsi.wr_be32(mut cdb10.items.slice_mut(0, 16), 2, 2048)
+    bshare.iscsi.wr_be16(mut cdb10.items.slice_mut(0, 16), 7, 128)
+    let .Some(r10) = bshare.iscsi.decode_rw_cdb(cdb10) else {
+        assert false
+        return
+    }
+    assert r10.lba == 2048
+    assert r10.count == 128
+
+    let kv_buf = std.bytes.Bytes.new()
+    bshare.iscsi.append_kv(mut kv_buf, "AuthMethod", "None")
+    bshare.iscsi.append_kv(mut kv_buf, "TargetName", bshare.protocol.ISCSI_TARGET_IQN)
+    let kvs = bshare.iscsi.parse_text_kv(kv_buf.view_of())
+    assert kvs.len() == 2
+    assert kvs[0].key == "AuthMethod" && kvs[0].val == "None"
+    assert kvs[1].val == bshare.protocol.ISCSI_TARGET_IQN
+
+    let rec_bytes = bshare.iscsi.encode_cow_idx_rec(4096, 65536)
+    let .Some(rec) = bshare.iscsi.decode_cow_idx_rec(rec_bytes) else {
+        assert false
+        return
+    }
+    assert rec.lba == 4096 && rec.offset == 65536
+
+    let inq = bshare.iscsi.build_inquiry_std(true)
+    assert inq.len() == 36 && inq[2] == 0x05
+    let vpd83 = bshare.iscsi.build_inquiry_vpd83(true)
+    assert vpd83.len() == 44 && vpd83[1] == 0x83
+    let vpdb0 = bshare.iscsi.build_inquiry_vpd_b0(true)
+    assert vpdb0.len() == 64 && vpdb0[1] == 0xB0
+}
+
+test "exfat boot region, upcase, and name hash" {
+    let boot = bshare.exfat.build_boot_region(2048, 4096, 16, 40, 60, 4, 0x1234_5678)
+    assert boot.len() == 24 * 512
+    assert boot[0] == 0xEB && boot[1] == 0x76 && boot[2] == 0x90
+    assert boot[3] == 'E' && boot[4] == 'X' && boot[5] == 'F' && boot[6] == 'A' && boot[7] == 'T'
+    assert boot[510] == 0x55 && boot[511] == 0xAA
+    // Backup copy at sector 12 matches sector 0
+    assert boot[12 * 512] == 0xEB && boot[12 * 512 + 3] == 'E'
+    // Sector 11 checksum matches sector 23 checksum
+    assert boot[11 * 512] == boot[23 * 512]
+
+    let up = bshare.exfat.build_upcase_table()
+    assert up.len() == 131_072
+    // 'a' (0x61) maps to 'A' (0x41)
+    assert up[0x61 * 2] == 0x41 && up[0x61 * 2 + 1] == 0
+
+    let h1 = bshare.exfat.name_hash(bshare.exfat.utf8_to_u16("Game.exe"))
+    let h2 = bshare.exfat.name_hash(bshare.exfat.utf8_to_u16("GAME.EXE"))
+    assert h1 == h2
+    assert bshare.exfat.should_skip_name("$$RECYCLE.BIN", true)
+    assert !bshare.exfat.should_skip_name("Game", true)
+}
+
+test "steam acf parser, patcher, and custom game id" {
+    let host_acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"730\"\n\t\"name\"\t\t\"Counter-Strike 2\"\n\t\"installdir\"\t\t\"Counter-Strike Global Offensive\"\n\t\"StateFlags\"\t\t\"1026\"\n\t\"buildid\"\t\t\"12345\"\n\t\"LastPlayed\"\t\t\"100\"\n\t\"LastOwner\"\t\t\"999\"\n\t\"StagingSize\"\t\t\"5000\"\n\t\"SizeOnDisk\"\t\t\"34359738368\"\n}\n"
+    let cli_acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"730\"\n\t\"name\"\t\t\"Counter-Strike 2\"\n\t\"buildid\"\t\t\"12345\"\n\t\"LastPlayed\"\t\t\"777\"\n\t\"LastOwner\"\t\t\"111\"\n}\n"
+    let .Some(g) = bshare.steam.parse_appmanifest(host_acf) else {
+        assert false
+        return
+    }
+    assert g.appid == "730"
+    assert g.name == "Counter-Strike 2"
+    assert g.size_str == "32.0 GB"
+
+    let patched = bshare.steam.patch_appmanifest_acf(host_acf, cli_acf, "C:\\\\Steam\\\\steam.exe")
+    assert bshare.steam.extract_vdf_value(patched, "LastPlayed") == "777"
+    assert bshare.steam.extract_vdf_value(patched, "LastOwner") == "111"
+    assert bshare.steam.extract_vdf_value(patched, "LauncherPath") == "C:\\\\Steam\\\\steam.exe"
+    assert bshare.steam.extract_vdf_value(patched, "StateFlags") == "4"
+
+    assert bshare.steam.make_dir_appid("Hades II - Preview") == "dir:hades_ii_preview"
+    assert bshare.steam.should_skip_nonsteam_subdir("SteamLibrary")
+    assert !bshare.steam.should_skip_nonsteam_subdir("Hades")
+}
+
+test "vexfat mix_hash wraps without overflow" {
+    let h1 = bshare.vexfat.mix_hash(0x5A3C_9E71_B2D4_8F01, "SuperLongGameAssetFolder_ShaderCache_0123456789")
+    let h2 = bshare.vexfat.mix_hash(0x5A3C_9E71_B2D4_8F01, "SuperLongGameAssetFolder_ShaderCache_0123456788")
+    assert h1 != h2
+}
+
+test "drive letter normalization, free letters, and vhdx mb/gb sizing" {
+    assert bshare.protocol.normalize_drive_letter("s") == .Some("S:")
+    assert bshare.protocol.normalize_drive_letter(" v:\\ ") == .Some("V:")
+    assert bshare.protocol.normalize_drive_letter("c:") == .None
+    assert bshare.protocol.normalize_drive_letter("9:") == .None
+
+    // Only C: (bit 2) and D: (bit 3) used -> first free should be E:
+    let free = bshare.protocol.compute_free_letters((1 << 2) | (1 << 3))
+    assert free.len() == 22
+    assert free[0] == "E:"
+    assert bshare.protocol.step_drive_letter("E:", free, true) == "F:"
+    assert bshare.protocol.step_drive_letter("E:", free, false) == "Z:"
+
+    assert bshare.protocol.compute_vhdx_size_mb(512, true) == .Ok(512)
+    assert bshare.protocol.compute_vhdx_size_mb(16, true).is_err()
+    assert bshare.protocol.compute_vhdx_size_mb(50, false) == .Ok(51_200)
+    assert bshare.protocol.compute_vhdx_size_mb(0, false).is_err()
+    assert bshare.protocol.compute_vhdx_size_mb(5000, false).is_err()
+}
+
+test "steam libraryfolders vdf parser and path unescape" {
+    assert bshare.steam.unescape_vdf_path("C:\\\\Program Files (x86)\\\\Steam\\\\") == "C:\\Program Files (x86)\\Steam"
+    assert bshare.steam.unescape_vdf_path("e:/Games/SteamLibrary/") == "e:\\Games\\SteamLibrary"
+    assert bshare.steam.unescape_vdf_path("D:\\\\") == "D:\\"
+
+    let modern = "\u{FEFF}\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t\t\"label\"\t\t\"\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\SteamLibrary\"\n\t\t\"label\"\t\t\"NVMe\"\n\t}\n\t\"2\"\n\t{\n\t\t\"path\"\t\t\"d:\\\\steamlibrary\\\\\"\n\t}\n}\n"
+    let libs_m = bshare.steam.parse_libraryfolders_vdf(modern)
+    assert libs_m.len() == 2
+    assert libs_m[0] == "C:\\Program Files (x86)\\Steam"
+    assert libs_m[1] == "D:\\SteamLibrary"
+
+    let legacy = "\"LibraryFolders\"\n{\n\t\"TimeNextStatsReport\"\t\t\"12345\"\n\t\"ContentStatsID\"\t\t\"999\"\n\t\"1\"\t\t\"E:\\\\SteamLibrary\"\n\t\"2\"\t\t\"F:/Steam\"\n}\n"
+    let libs_l = bshare.steam.parse_libraryfolders_vdf(legacy)
+    assert libs_l.len() == 2
+    assert libs_l[0] == "E:\\SteamLibrary"
+    assert libs_l[1] == "F:\\Steam"
+}
+
+test "steam redist filter and steamcmd launch exe parser" {
+    assert bshare.steam.is_steam_redistributable("228980", "Steamworks Common Redistributables")
+    assert bshare.steam.is_steam_redistributable("999999", "Steam Linux Runtime - Soldier")
+    assert !bshare.steam.is_steam_redistributable("730", "Counter-Strike 2")
+
+    let sample = "{\"data\":{\"730\":{\"common\":{\"type\":\"Game\"},\"config\":{\"launch\":{\"0\":{\"executable\":\"game/bin/win64/cs2.exe\",\"config\":{\"osarch\":\"64\",\"oslist\":\"windows\",\"realm\":\"steamglobal\"}},\"1\":{\"executable\":\"game/cs2.sh\",\"config\":{\"oslist\":\"linux\"}},\"2\":{\"executable\":\"csgo.exe\",\"type\":\"option1\",\"config\":{\"betakey\":\"demo_viewer\",\"oslist\":\"windows\"}},\"3\":{\"executable\":\"workshop.exe\",\"config\":{\"ownsdlc\":\"2279721\",\"oslist\":\"windows\"}},\"4\":{\"executable\":\"china.exe\",\"config\":{\"oslist\":\"windows\",\"realm\":\"steamchina\"}}}}}}"
+    assert !bshare.steam.is_steamcmd_non_game(sample, "730")
+    assert bshare.steam.extract_steamcmd_launch_exe(sample, "730") == .Some("game\\bin\\win64\\cs2.exe")
+
+    let tool = "{\"data\":{\"228980\":{\"common\":{\"type\":\"Tool\"}}}}"
+    assert bshare.steam.is_steamcmd_non_game(tool, "228980")
+
+    let kv_pipe = bshare.steam.parse_kv_line("730|game\\bin\\win64\\cs2.exe")
+    let kv_tab = bshare.steam.parse_kv_line("1085660\tdestiny2launcher.exe")
+    assert kv_pipe is .Some(p1) && p1.key == "730" && p1.val == "game\\bin\\win64\\cs2.exe"
+    assert kv_tab is .Some(p2) && p2.key == "1085660" && p2.val == "destiny2launcher.exe"
+}

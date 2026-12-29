@@ -1,0 +1,681 @@
+namespace bshare.session
+
+pub struct ClientPeer {
+    pub id: str
+    pub ip: str
+    pub hostname: str
+    pub mount_letter: str
+    pub connected_at: str
+    pub status: str
+    pub kick_requested: bool = false
+}
+
+pub struct LogLine {
+    pub time: str
+    pub level: str
+    pub text: str
+}
+
+/// Shared state exchanged between background PoolTasks workers and the UI thread.
+pub struct RuntimeState {
+    pub host_active: bool = false
+    pub host_start_req: bool = false
+    pub host_ip: str = ""
+    pub host_drive: str = ""
+    pub host_nbd_active: bool = false
+    pub host_nbd_status: str = "Stopped"
+    pub host_invite_code: str = ""
+    pub host_invite_mode: str = ""
+    pub host_bundle_json: str = "{\"nbd_active\":false,\"games\":[]}"
+    pub host_game_count: u64 = 0
+    pub host_clients: Vec<ClientPeer> = []
+    pub next_client_id: u64 = 1
+
+    pub cli_connected: bool = false
+    pub cli_host_ip: str = ""
+    pub cli_mount_letter: str = "G:"
+    pub cli_mount_status: str = ""
+    pub cli_link_status: str = "offline" // "online" | "reconnecting" | "offline"
+    pub cli_library_subpath: str = ""
+    pub cli_daemon_pid: u32 = 0
+    pub cli_stop_event: str = ""
+    pub cli_is_local: bool = false
+    pub cli_games: Vec<bshare.steam.GameEntry> = []
+    pub cli_last_rtt_ms: u64 = 0
+
+    pub discovered: Vec<bshare.discovery.DiscoveredPeer> = []
+    pub local_codes: Map<str, str> = Map.new()
+    pub logs: Vec<LogLine> = []
+
+    // Raw telemetry totals updated by host NBD/control workers and client proxy_stats.json reader
+    pub read_bytes_total: u64 = 0
+    pub write_bytes_total: u64 = 0
+    pub cache_hits: u64 = 0
+    pub cache_misses: u64 = 0
+    pub cow_bytes: u64 = 0
+    pub cow_sectors: u64 = 0
+    pub rtt_ms: u64 = 0
+    pub reconnects: u64 = 0
+    pub proxy_healthy: bool = false
+
+    // Worker control flags
+    pub app_stopping: bool = false
+    pub host_stop_req: bool = false
+    pub cli_stop_req: bool = false
+}
+
+pub fn RuntimeState.new() -> RuntimeState {
+    RuntimeState { local_codes: Map.new() }
+}
+
+pub fn RuntimeState.push_log(mut rt: RuntimeState, time: str, level: str, text: str) {
+    rt.logs.push(LogLine { time: time.clone(), level: level.clone(), text: text.clone() })
+    if (rt.logs.len() > 80) {
+        let kept: Vec<LogLine> = []
+        for i in (rt.logs.len() - 80)..rt.logs.len() {
+            kept.push(rt.logs[i].clone())
+        }
+        rt.logs = move kept
+    }
+}
+
+/// Checks if `ip` belongs to the local machine (avoids launching NBD/iSCSI against self).
+pub fn is_local_ip(ip: str) -> bool needs { bshare.platform.WinNative } {
+    let clean = bshare.protocol.strip_port(ip)
+    if (clean == "127.0.0.1" || clean == "localhost") { return true }
+    let adapters = bshare.win.list_adapters()
+    for i in 0..adapters.len() {
+        if (adapters[i].ip == clean) { return true }
+    }
+    false
+}
+
+/// Resolves user input (direct IPv4, local offline code, Base36 LAN code, or PwPush cloud code) to a host IP.
+pub fn resolve_join_target(input: str, local_codes: Map<str, str>) -> Result<str, str> needs { bshare.platform.WinNative } {
+    let raw = input.trim()
+    if (raw.is_empty()) {
+        return .Err("Enter a Host IP, invite code, or pick a LAN host.")
+    }
+    if (raw.starts_with("http://") || raw.starts_with("https://")) {
+        return .Ok(raw.clone())
+    }
+    if (bshare.protocol.is_valid_ipv4(raw)) {
+        let clean = bshare.protocol.strip_port(raw)
+        return .Ok(if (clean == "localhost") { "127.0.0.1" } else { clean })
+    }
+    let low = bshare.protocol.ascii_lower(raw)
+    if (local_codes.lookup(low) is .Some(ip)) {
+        return .Ok(ip)
+    }
+    // Try PwPush cloud code first if online, then offline Base36 code
+    if (bshare.win.pwpush_fetch(raw) is .Some(payload)) {
+        if (bshare.protocol.is_valid_ipv4(payload)) {
+            return .Ok(bshare.protocol.strip_port(payload))
+        }
+    }
+    if (bshare.protocol.decode_lan_code(raw) is .Some(ip)) {
+        return .Ok(ip)
+    }
+    .Err("Could not resolve '${raw}'. Use an invite code, LAN host, or IPv4 address.")
+}
+
+/// Generates a cloud PwPush burn-on-read invite code, falling back cleanly to offline Base36 LAN code.
+pub struct InviteResult {
+    pub code: str
+    pub mode: str
+}
+
+pub fn create_invite_code(ip: str) -> InviteResult needs { bshare.platform.WinNative } {
+    if (bshare.win.pwpush_create(ip, 600) is .Some(tok)) {
+        return InviteResult { code: tok, mode: "Cloud Burn-on-Read (10m, 1 view)" }
+    }
+    let code = bshare.protocol.encode_lan_code(ip) ?? ip.clone()
+    InviteResult { code, mode: "Offline LAN Code (Base36)" }
+}
+
+/// Runs the background UDP 9001 auto-discovery listener and periodic host beacon broadcaster.
+pub fn discovery_loop(
+    move rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+) needs { bshare.platform.WinNative } {
+    defer std.sync.Shared.release_mutex(move rt_mutex)
+    let _ = bshare.platform.WinNative.net_init()
+    let udp = bshare.platform.WinNative.udp_open_broadcast(bshare.protocol.DISCOVERY_PORT)
+    if (udp == 0) {
+        return
+    }
+    defer {
+        let _ = bshare.platform.WinNative.tcp_close(udp)
+    }
+
+    let recv_buf = Vec.filled<u8>(4096, 0)
+    let sender_buf = Vec.filled<u8>(64, 0)
+    let sender_len = Vec.filled<u32>(1, 0)
+    let last_beacon_ms: u64 = 0
+    let comp_name = bshare.win.computer_name()
+
+    loop {
+        let now = bshare.win.now_ms()
+        let stopping = false
+        let hosting = false
+        let h_ip = ""
+        let h_drv = ""
+        let h_games: u64 = 0
+        let h_nbd = false
+
+        rt_mutex.with_mutex { rt =>
+            stopping = rt.app_stopping
+            hosting = rt.host_active
+            h_ip = rt.host_ip.clone()
+            h_drv = rt.host_drive.clone()
+            h_games = rt.host_game_count
+            h_nbd = rt.host_nbd_active
+            bshare.discovery.prune_stale_peers(mut rt.discovered, now)
+        }
+        if (stopping) { break }
+
+        // Broadcast beacon every 2s while hosting
+        if (hosting && !h_ip.is_empty() && now - last_beacon_ms >= bshare.discovery.BEACON_INTERVAL_MS) {
+            last_beacon_ms = now
+            let payload = bshare.discovery.encode_beacon(bshare.discovery.BeaconPayload {
+                name: comp_name.clone(),
+                ip: h_ip.clone(),
+                control_port: bshare.protocol.CONTROL_PORT,
+                nbd_port: bshare.protocol.NBD_PORT,
+                drive: h_drv,
+                game_count: h_games,
+                nbd_active: h_nbd,
+                version: bshare.protocol.BSHARE_VERSION,
+            })
+            let raw = std.bytes.of_str(payload)
+            let adapters = bshare.win.list_adapters()
+            for i in 0..adapters.len() {
+                let _ = bshare.platform.WinNative.udp_send_to(
+                    udp,
+                    std.bytes.of_str(adapters[i].broadcast),
+                    bshare.protocol.DISCOVERY_PORT,
+                    raw,
+                )
+            }
+            let _ = bshare.platform.WinNative.udp_send_to(
+                udp,
+                std.bytes.of_str("255.255.255.255"),
+                bshare.protocol.DISCOVERY_PORT,
+                raw,
+            )
+        }
+
+        // Listen for beacons (500ms timeout)
+        let n = bshare.platform.WinNative.udp_recv_from(
+            udp,
+            mut recv_buf.items.slice_mut(0, 4096),
+            mut sender_buf.items.slice_mut(0, 64),
+            mut sender_len.items.slice_mut(0, 1),
+            500,
+        )
+        if (n > 0) {
+            let s_ip = bshare.win.read_str_from_buf(sender_buf, sender_len[0].to_i32())
+            if (bshare.discovery.decode_beacon(recv_buf[0..n.to_u64()], s_ip, now) is .Some(peer)) {
+                // Skip our own beacon unless debugging
+                if (!(hosting && peer.ip == h_ip)) {
+                    rt_mutex.with_mutex { rt =>
+                        let _ = bshare.discovery.upsert_peer(mut rt.discovered, move peer)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs the host TCP 9000 control server while `stop_flag` is false.
+pub fn run_host_control_server(
+    move rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { bshare.platform.WinNative, std.tasks.Tasks } {
+    defer {
+        std.sync.Shared.release_mutex(move rt_mutex)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+    let lsock = bshare.platform.WinNative.tcp_listen(bshare.protocol.CONTROL_PORT, 0)
+    if (lsock == 0) {
+        let now_s = bshare.win.local_hms()
+        rt_mutex.with_mutex { rt =>
+            rt.host_active = false
+            rt.push_log(now_s, "ERR", "Could not bind TCP control port 9000.")
+        }
+        return
+    }
+    defer {
+        let _ = bshare.platform.WinNative.tcp_close(lsock)
+    }
+
+    let ip_buf = Vec.filled<u8>(64, 0)
+    let ip_len = Vec.filled<u32>(1, 0)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (!stop_flag.with { a => a.load(.Acquire) }) {
+            let cs = bshare.platform.WinNative.tcp_accept(
+                lsock,
+                mut ip_buf.items.slice_mut(0, 64),
+                mut ip_len.items.slice_mut(0, 1),
+            )
+            if (cs != 0) {
+                let t = fork {
+                    handle_host_client(cs, rt_mutex.share(), stop_flag.share())
+                }
+                tasks.push_linear(move t)
+            }
+        }
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn handle_host_client(
+    sock: u64,
+    move rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { bshare.platform.WinNative } {
+    defer {
+        let _ = bshare.platform.WinNative.tcp_shutdown(sock)
+        let _ = bshare.platform.WinNative.tcp_close(sock)
+        std.sync.Shared.release_mutex(move rt_mutex)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+    let ip_buf = Vec.filled<u8>(64, 0)
+    let ip_n = bshare.platform.WinNative.tcp_peer_ip(sock, mut ip_buf.items.slice_mut(0, 64))
+    let raw_ip = bshare.win.read_str_from_buf(ip_buf, ip_n)
+    let peer_ip = if (raw_ip.is_empty()) { "unknown" } else { raw_ip }
+
+    let .Some(hello_line) = bshare.win.recv_line(sock, 5000) else { return }
+    let .Some(info) = bshare.protocol.parse_hello(hello_line) else { return }
+
+    let cid = ""
+    let bundle = ""
+    let now_s = bshare.win.local_hms()
+    rt_mutex.with_mutex { rt =>
+        cid = "cli-${rt.next_client_id}"
+        rt.next_client_id += 1
+        bundle = rt.host_bundle_json.clone()
+        rt.host_clients.push(ClientPeer {
+            id: cid.clone(),
+            ip: peer_ip.clone(),
+            hostname: info.hostname.clone(),
+            mount_letter: info.mount_letter.clone(),
+            connected_at: now_s.clone(),
+            status: "Active • Drive ${info.mount_letter}",
+        })
+        rt.push_log(now_s, "OK", "Client connected: ${info.hostname} (${peer_ip})")
+    }
+
+    let _ = bshare.win.send_line(sock, "WELCOME_JSON ${bundle}")
+
+    while (!stop_flag.with { a => a.load(.Acquire) }) {
+        let kicked = false
+        rt_mutex.with_mutex { rt =>
+            for i in 0..rt.host_clients.len() {
+                if (rt.host_clients[i].id == cid && rt.host_clients[i].kick_requested) {
+                    kicked = true
+                    break
+                }
+            }
+        }
+        if (kicked) {
+            let _ = bshare.win.send_line(sock, "KICK")
+            break
+        }
+        let line_res = bshare.win.recv_line_poll(sock, 1000)
+        match line_res {
+            .Timeout => continue
+            .Closed => break
+            .Line { text } => {
+                let msg = bshare.protocol.parse_control_line(text)
+                match msg {
+                    .Bye => break
+                    .Ping => {
+                        if (!bshare.win.send_line(sock, "PONG")) { break }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if (stop_flag.with { a => a.load(.Acquire) }) {
+        let _ = bshare.win.send_line(sock, "HOST_STOP")
+    }
+
+    let end_s = bshare.win.local_hms()
+    rt_mutex.with_mutex { rt =>
+        let kept: Vec<ClientPeer> = []
+        for i in 0..rt.host_clients.len() {
+            if (rt.host_clients[i].id != cid) {
+                kept.push(rt.host_clients[i].clone())
+            }
+        }
+        rt.host_clients = move kept
+        rt.push_log(end_s, "INFO", "Client disconnected: ${peer_ip}")
+    }
+}
+
+/// Starts the host NBD server accept loop using a shared read-only export backing.
+pub fn run_host_nbd_server(
+    move backing_sh: std.sync.Shared<bshare.nbd_srv.ExportBacking>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move bytes_served: std.sync.Shared<std.sync.Atomic<u64>>,
+    move requests_served: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { bshare.platform.WinNative } {
+    defer {
+        std.sync.Shared.release(move backing_sh)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_atomic(move bytes_served)
+        std.sync.Shared.release_atomic(move requests_served)
+    }
+    let lsock = bshare.platform.WinNative.tcp_listen(bshare.protocol.NBD_PORT, 0)
+    if (lsock == 0) { return }
+    defer { let _ = bshare.platform.WinNative.tcp_close(lsock) }
+
+    let ip_buf = Vec.filled<u8>(64, 0)
+    let ip_len = Vec.filled<u32>(1, 0)
+    while (!stop.with { a => a.load(.Acquire) }) {
+        let cs = bshare.platform.WinNative.tcp_accept(
+            lsock,
+            mut ip_buf.items.slice_mut(0, 64),
+            mut ip_len.items.slice_mut(0, 1),
+        )
+        if (cs != 0) {
+            backing_sh.with { backing =>
+                bshare.nbd_srv.serve_client(cs, backing, stop, bytes_served, requests_served)
+            }
+        }
+    }
+}
+
+/// Persistent background supervisor that starts/stops the TCP 9000 + NBD 10809 servers on request.
+pub fn host_supervisor_loop(
+    move rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    move bytes_served: std.sync.Shared<std.sync.Atomic<u64>>,
+    move requests_served: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { bshare.platform.WinNative, std.tasks.Tasks } {
+    defer {
+        std.sync.Shared.release_mutex(move rt_mutex)
+        std.sync.Shared.release_atomic(move stop_flag)
+        std.sync.Shared.release_atomic(move bytes_served)
+        std.sync.Shared.release_atomic(move requests_served)
+    }
+
+    loop {
+        let stopping = false
+        let should_start = false
+        let h_ip = ""
+        let h_drv = ""
+        rt_mutex.with_mutex { rt =>
+            stopping = rt.app_stopping
+            if (rt.host_start_req) {
+                should_start = true
+                rt.host_start_req = false
+                h_ip = rt.host_ip.clone()
+                h_drv = rt.host_drive.clone()
+            }
+        }
+        if (stopping) { break }
+        if (!should_start) {
+            bshare.platform.WinNative.sleep_ms(120)
+            continue
+        }
+
+        match bshare.nbd_srv.open_export(h_ip, h_drv) {
+            .Ok(backing) => {
+                let nbd_msg = backing.status_msg.clone()
+                let bundle = bshare.library.build_host_bundle_json(h_drv, true)
+                let games = bshare.library.scan_all_games(h_drv)
+                let gcount = games.len()
+                let inv = create_invite_code(h_ip)
+                let now_s = bshare.win.local_hms()
+                stop_flag.with { a => a.store(false, .Release) }
+                bytes_served.with { a => a.store(0, .Relaxed) }
+                requests_served.with { a => a.store(0, .Relaxed) }
+                rt_mutex.with_mutex { rt =>
+                    rt.host_active = true
+                    rt.host_nbd_active = true
+                    rt.host_nbd_status = nbd_msg
+                    rt.host_invite_code = inv.code.clone()
+                    rt.host_invite_mode = inv.mode
+                    rt.host_bundle_json = bundle
+                    rt.host_game_count = gcount
+                    rt.local_codes.insert(bshare.protocol.ascii_lower(inv.code), h_ip.clone())
+                    rt.push_log(now_s, "OK", "Hosting ${h_drv} on ${h_ip}:9000 + NBD 10809 (${gcount} games)")
+                }
+
+                let back_sh = std.sync.Shared.new(move backing)
+                scope {
+                    let ctrl = fork {
+                        run_host_control_server(rt_mutex.share(), stop_flag.share())
+                    }
+                    let nbd = fork {
+                        run_host_nbd_server(
+                            back_sh.share(),
+                            stop_flag.share(),
+                            bytes_served.share(),
+                            requests_served.share(),
+                        )
+                    }
+                    std.tasks.Task.join_ok(move ctrl)
+                    std.tasks.Task.join_ok(move nbd)
+                }
+                match std.sync.Shared.try_unwrap(move back_sh) {
+                    .Ok(b) => bshare.nbd_srv.close_export(b)
+                    .Err(s) => std.sync.Shared.release(move s)
+                }
+
+                let end_s = bshare.win.local_hms()
+                rt_mutex.with_mutex { rt =>
+                    rt.host_active = false
+                    rt.host_nbd_active = false
+                    rt.host_nbd_status = "Stopped"
+                    rt.host_invite_code = ""
+                    rt.host_invite_mode = ""
+                    rt.host_clients = []
+                    rt.push_log(end_s, "INFO", "Host session stopped.")
+                }
+            }
+            .Err(e) => {
+                let err_s = bshare.win.local_hms()
+                rt_mutex.with_mutex { rt =>
+                    rt.host_active = false
+                    rt.host_nbd_active = false
+                    rt.host_nbd_status = e.clone()
+                    rt.push_log(err_s, "ERR", e)
+                }
+            }
+        }
+    }
+}
+
+/// Reads client CoW proxy telemetry written by `--iscsi-proxy` to `cow_cache\proxy_stats.json`.
+pub fn read_client_proxy_stats(rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>) needs { bshare.platform.WinNative } {
+    let p = bshare.win.join_win(bshare.win.join_win(bshare.win.get_data_dir(), "cow_cache"), "proxy_stats.json")
+    let txt = bshare.win.read_file_text(p)
+    if (txt.is_empty()) { return }
+    let cur = std.json.Cursor.new(std.bytes.of_str(txt))
+    let rb = try { cur.field("read_bytes")?.as_u64()? } catch { _ => 0 }
+    let wb = try { cur.field("write_bytes")?.as_u64()? } catch { _ => 0 }
+    let ch = try { cur.field("cache_hits")?.as_u64()? } catch { _ => 0 }
+    let cm = try { cur.field("cache_misses")?.as_u64()? } catch { _ => 0 }
+    let cb = try { cur.field("cow_bytes")?.as_u64()? } catch { _ => 0 }
+    let cs = try { cur.field("cow_sectors")?.as_u64()? } catch { _ => 0 }
+    let rc = try { cur.field("reconnects")?.as_u64()? } catch { _ => 0 }
+    let healthy = try { cur.field("healthy")?.as_bool()? } catch { _ => false }
+    rt_mutex.with_mutex { rt =>
+        rt.read_bytes_total = rb
+        rt.write_bytes_total = wb
+        rt.cache_hits = ch
+        rt.cache_misses = cm
+        rt.cow_bytes = cb
+        rt.cow_sectors = cs
+        rt.reconnects = rc
+        rt.proxy_healthy = healthy
+    }
+}
+
+/// Connects to a host control server, prepares the local client view + junctions, and optionally launches `--iscsi-proxy`.
+pub fn connect_client(
+    raw_target: str,
+    preferred_letter: str,
+    rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+) -> Result<str, str> needs { bshare.platform.WinNative } {
+    let local_codes: Map<str, str> = Map.new()
+    rt_mutex.with_mutex { rt =>
+        local_codes = rt.local_codes.clone()
+    }
+    let host_ip = resolve_join_target(raw_target, local_codes)?
+    let letter = if (preferred_letter.trim().is_empty()) {
+        bshare.win.pick_free_drive_letter("G:")
+    } else {
+        let up = bshare.protocol.ascii_upper(preferred_letter.trim())
+        if (up.len() == 1) { "${up}:" } else { up[0..2].clone() }
+    }
+
+    let t0 = bshare.win.now_ms()
+    let sock = bshare.platform.WinNative.tcp_connect(std.bytes.of_str(host_ip), bshare.protocol.CONTROL_PORT, 3500)
+    if (sock == 0) {
+        return .Err("Could not reach host ${host_ip}:9000. Verify sharing is active.")
+    }
+    let comp = bshare.win.computer_name()
+    let hello = bshare.protocol.format_hello(comp, letter)
+    if (!bshare.win.send_line(sock, hello)) {
+        let _ = bshare.platform.WinNative.tcp_close(sock)
+        return .Err("Failed sending HELLO handshake.")
+    }
+    let .Some(welcome) = bshare.win.recv_line(sock, 10_000) else {
+        let _ = bshare.platform.WinNative.tcp_close(sock)
+        return .Err("Host closed connection during handshake.")
+    }
+    let rtt = bshare.win.now_ms() - t0
+    if (!welcome.starts_with("WELCOME_JSON ")) {
+        let _ = bshare.platform.WinNative.tcp_close(sock)
+        return .Err("Invalid response from host.")
+    }
+    let bundle_json = welcome[13..welcome.len()].clone()
+    let _ = bshare.win.send_line(sock, "BYE")
+    let _ = bshare.platform.WinNative.tcp_close(sock)
+
+    let cur = std.json.Cursor.new(std.bytes.of_str(bundle_json))
+    let host_drv = try { cur.field("host_drive")?.as_str()? } catch { _ => "" }
+    let nbd_active = try { cur.field("nbd_active")?.as_bool()? } catch { _ => false }
+    let subpath = try { cur.field("library_subpath")?.as_str()? } catch { _ => "" }
+    let games = bshare.library.parse_bundle_games(bundle_json)
+    let local_host = is_local_ip(host_ip)
+
+    let backing_root = ""
+    let daemon_pid: u32 = 0
+    let stop_ev = ""
+    let mount_note = ""
+
+    if (local_host) {
+        backing_root = host_drv.clone()
+        mount_note = "Local host share • ${letter}\\"
+    } else if (nbd_active) {
+        let data_dir = bshare.win.get_data_dir()
+        let ov_dir = bshare.win.join_win(data_dir, "cow_cache")
+        let _ = bshare.win.mkdir_all(ov_dir)
+        stop_ev = "BShareIscsiStop_${bshare.win.now_ms()}"
+        if (bshare.platform.WinNative.local_port_listening(bshare.protocol.ISCSI_PORT) == 0) {
+            daemon_pid = bshare.platform.WinNative.launch_detached_proxy(
+                std.bytes.of_str(host_ip),
+                std.bytes.of_str(ov_dir),
+                std.bytes.of_str(bshare.protocol.ISCSI_TARGET_IQN),
+                bshare.protocol.ISCSI_PORT,
+                std.bytes.of_str(stop_ev),
+            )
+            for _w in 0..20 {
+                if (bshare.platform.WinNative.local_port_listening(bshare.protocol.ISCSI_PORT) != 0) { break }
+                bshare.platform.WinNative.sleep_ms(100)
+            }
+        }
+        let bdir = bshare.win.join_win(bshare.win.join_win(data_dir, "clients"), "_backing")
+        let _ = bshare.win.mkdir_all(bdir)
+        let _ = bshare.platform.WinNative.set_hidden(std.bytes.of_str(bdir))
+        let ps = "$$ErrorActionPreference='SilentlyContinue'; Set-Service msiscsi -StartupType Automatic; Start-Service msiscsi; $$iqn='${bshare.protocol.ISCSI_TARGET_IQN}'; if(-not(Get-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260)){New-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260 | Out-Null}; if(-not(Get-IscsiSession|Where-Object{$$_.TargetNodeAddress -eq $$iqn})){Connect-IscsiTarget -NodeAddress $$iqn -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260 -IsPersistent $$false | Out-Null}; $$d=Get-Disk|Where-Object{$$_.BusType -eq 'iSCSI' -and $$_.FriendlyName -like '*LANHARE*'}|Select-Object -First 1; if($$d){if($$d.IsOffline){Set-Disk -Number $$d.Number -IsOffline $$false}; if($$d.IsReadOnly){Set-Disk -Number $$d.Number -IsReadOnly $$false}; $$pt=Get-Partition -DiskNumber $$d.Number|Where-Object{$$_.Type -ne 'Reserved'}|Select-Object -First 1; if($$pt -and -not($$pt.AccessPaths|Where-Object{$$_ -notlike '\\\\?\\*'})){Add-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AccessPath '${bdir}'}}"
+        let ps_out = Vec.filled<u8>(64, 0)
+        let _ = bshare.platform.WinNative.run_ps_hidden(std.bytes.of_str(ps), 1, mut ps_out.items.slice_mut(0, 64))
+        backing_root = bdir
+        mount_note = "Windows iSCSI CoW • ${letter}\\"
+    } else {
+        mount_note = "Metadata synced (NBD inactive) • ${letter}\\"
+    }
+
+    let mount_folder = bshare.library.prepare_client_view(host_ip, bundle_json, backing_root)
+    let _ = bshare.platform.WinNative.map_subst_drive(std.bytes.of_str(letter), std.bytes.of_str(mount_folder))
+    let _ = bshare.platform.WinNative.notify_drive_change(1, std.bytes.of_str("${letter}\\"))
+    let _ = bshare.win.reg_set(bshare.protocol.REG_KEY_BSHARE, "LastHostIp", host_ip)
+
+    let now_s = bshare.win.local_hms()
+    let gcount = games.len()
+    rt_mutex.with_mutex { rt =>
+        rt.cli_connected = true
+        rt.cli_host_ip = host_ip.clone()
+        rt.cli_mount_letter = letter.clone()
+        rt.cli_mount_status = mount_note.clone()
+        rt.cli_link_status = "online"
+        rt.cli_library_subpath = subpath
+        rt.cli_daemon_pid = daemon_pid
+        rt.cli_stop_event = stop_ev
+        rt.cli_is_local = local_host
+        rt.cli_games = move games
+        rt.rtt_ms = rtt
+        rt.push_log(now_s, "OK", "Joined ${host_ip} on ${letter}\\ (${gcount} games)")
+    }
+    .Ok(mount_note)
+}
+
+/// Disconnects the client drive, removes NTFS junctions cleanly, disconnects msiscsi, and stops `--iscsi-proxy`.
+pub fn disconnect_client(rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>) needs { bshare.platform.WinNative } {
+    let host_ip = ""
+    let letter = ""
+    let subpath = ""
+    let pid: u32 = 0
+    let stop_ev = ""
+    rt_mutex.with_mutex { rt =>
+        host_ip = rt.cli_host_ip.clone()
+        letter = rt.cli_mount_letter.clone()
+        subpath = rt.cli_library_subpath.clone()
+        pid = rt.cli_daemon_pid
+        stop_ev = rt.cli_stop_event.clone()
+        rt.cli_connected = false
+        rt.cli_link_status = "offline"
+        rt.cli_mount_status = "Disconnected"
+        rt.cli_games = []
+    }
+
+    if (!letter.is_empty()) {
+        let _ = bshare.platform.WinNative.unmap_subst_drive(std.bytes.of_str(letter))
+        let _ = bshare.platform.WinNative.notify_drive_change(0, std.bytes.of_str("${letter}\\"))
+    }
+    if (!host_ip.is_empty()) {
+        bshare.library.cleanup_client_junctions(host_ip, subpath)
+    }
+    if (!stop_ev.is_empty()) {
+        let _ = bshare.platform.WinNative.open_and_signal_event(std.bytes.of_str(stop_ev))
+    }
+    if (pid != 0) {
+        let _ = bshare.platform.WinNative.wait_pid(pid, 3000)
+    }
+    let ps = "$$ErrorActionPreference='SilentlyContinue'; $$iqn='${bshare.protocol.ISCSI_TARGET_IQN}'; Get-IscsiSession|Where-Object{$$_.TargetNodeAddress -eq $$iqn}|Disconnect-IscsiTarget -Confirm:$$false; Remove-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260 -Confirm:$$false"
+    let ps_out = Vec.filled<u8>(64, 0)
+    let _ = bshare.platform.WinNative.run_ps_hidden(std.bytes.of_str(ps), 1, mut ps_out.items.slice_mut(0, 64))
+
+    let now_s = bshare.win.local_hms()
+    rt_mutex.with_mutex { rt =>
+        rt.push_log(now_s, "INFO", "Disconnected ${letter}\\ cleanly.")
+    }
+}
+
+/// Resets the local CoW overlay cache (`cow_data.bin`, `cow_index.bin`, `proxy_stats.json`).
+pub fn reset_cow_cache() -> bool needs { bshare.platform.WinNative } {
+    let ov = bshare.win.join_win(bshare.win.get_data_dir(), "cow_cache")
+    let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(bshare.win.join_win(ov, "cow_data.bin")))
+    let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(bshare.win.join_win(ov, "cow_index.bin")))
+    let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(bshare.win.join_win(ov, "proxy_stats.json")))
+    let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(bshare.win.join_win(ov, "disk_meta.txt")))
+    true
+}

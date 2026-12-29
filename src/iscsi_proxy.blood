@@ -1,0 +1,914 @@
+namespace bshare.proxy
+
+/// Lightweight persistent Copy-on-Write + LRU-cached NBD client backing the local iSCSI target.
+pub struct CowState {
+    pub host_ip: str
+    pub overlay_dir: str
+    pub target_iqn: str
+    pub nbd_sock: u64 = 0
+    pub disk_bytes: u64 = 0
+    pub h_cow_data: u64 = 0
+    pub h_cow_index: u64 = 0
+    pub cow_next_offset: u64 = 0
+    pub cow_map: Map<u64, u64> = Map.new()
+    pub cache_order: Vec<u64> = []
+    pub cache_data: Map<u64, Vec<u8>> = Map.new()
+    pub max_cache_chunks: u64 = 1024 // 64 MB RAM cache (1024 * 64 KB chunks)
+    pub read_bytes_total: u64 = 0
+    pub write_bytes_total: u64 = 0
+    pub cache_hits: u64 = 0
+    pub cache_misses: u64 = 0
+    pub reconnects: u64 = 0
+    pub healthy: bool = false
+    pub next_handle: u64 = 1
+    pub last_stats_ms: u64 = 0
+}
+
+pub fn CowState.open(host_ip: str, overlay_dir: str, target_iqn: str) -> Result<CowState, str> needs { bshare.platform.WinNative } {
+    let _ = bshare.win.mkdir_all(overlay_dir)
+    let data_p = bshare.win.join_win(overlay_dir, "cow_data.bin")
+    let idx_p = bshare.win.join_win(overlay_dir, "cow_index.bin")
+    let h_data = bshare.platform.WinNative.open_file_rw(std.bytes.of_str(data_p), 0)
+    let h_idx = bshare.platform.WinNative.open_file_rw(std.bytes.of_str(idx_p), 0)
+    if (h_data == 0 || h_idx == 0) {
+        if (h_data != 0) { let _ = bshare.platform.WinNative.file_close(h_data) }
+        if (h_idx != 0) { let _ = bshare.platform.WinNative.file_close(h_idx) }
+        return .Err("Failed to open CoW overlay files.")
+    }
+
+    let data_sz = bshare.platform.WinNative.file_size(h_data)
+    let idx_sz = bshare.platform.WinNative.file_size(h_idx)
+    let cow_map: Map<u64, u64> = Map.new()
+    let rec_buf = Vec.filled<u8>(16, 0)
+    let off: u64 = 0
+    while (off + 16 <= idx_sz) {
+        let got = bshare.platform.WinNative.file_read_at(h_idx, off, mut rec_buf.items.slice_mut(0, 16))
+        if (got != 16) { break }
+        if (bshare.iscsi.decode_cow_idx_rec(rec_buf) is .Some(rec)) {
+            if (rec.offset + 512 <= data_sz) {
+                cow_map.insert(rec.lba, rec.offset)
+            }
+        }
+        off += 16
+    }
+
+    let cached_sz = load_disk_meta(overlay_dir)
+    .Ok(CowState {
+        host_ip: host_ip.clone(),
+        overlay_dir: overlay_dir.clone(),
+        target_iqn: if (target_iqn.is_empty()) { bshare.protocol.ISCSI_TARGET_IQN } else { target_iqn.clone() },
+        disk_bytes: cached_sz,
+        h_cow_data: h_data,
+        h_cow_index: h_idx,
+        cow_next_offset: data_sz,
+        cow_map: move cow_map,
+    })
+}
+
+priv fn load_disk_meta(overlay_dir: str) -> u64 needs { bshare.platform.WinNative } {
+    let p = bshare.win.join_win(overlay_dir, "disk_meta.txt")
+    let s = bshare.win.read_file_text(p).trim()
+    std.num.parse_u64(s) catch { _ => 0 }
+}
+
+priv fn save_disk_meta(overlay_dir: str, sz: u64) needs { bshare.platform.WinNative } {
+    let p = bshare.win.join_win(overlay_dir, "disk_meta.txt")
+    let _ = bshare.win.write_file_text(p, "${sz}")
+}
+
+pub fn CowState.write_stats(mut st: CowState, force: bool) needs { bshare.platform.WinNative } {
+    let now = bshare.win.now_ms()
+    if (!force && st.last_stats_ms != 0 && now - st.last_stats_ms < 400) { return }
+    st.last_stats_ms = now
+    let hs = if (st.healthy) { "true" } else { "false" }
+    let json = "{\"read_bytes\":${st.read_bytes_total},\"write_bytes\":${st.write_bytes_total},\"cache_hits\":${st.cache_hits},\"cache_misses\":${st.cache_misses},\"cow_bytes\":${st.cow_next_offset},\"cow_sectors\":${st.cow_map.len()},\"disk_bytes\":${st.disk_bytes},\"reconnects\":${st.reconnects},\"healthy\":${hs},\"updated_ms\":${now}}"
+    let p = bshare.win.join_win(st.overlay_dir, "proxy_stats.json")
+    let _ = bshare.win.write_file_text(p, json)
+}
+
+pub fn CowState.close(mut st: CowState) needs { bshare.platform.WinNative } {
+    if (st.nbd_sock != 0) {
+        let _ = bshare.platform.WinNative.tcp_shutdown(st.nbd_sock)
+        let _ = bshare.platform.WinNative.tcp_close(st.nbd_sock)
+        st.nbd_sock = 0
+    }
+    if (st.h_cow_data != 0) {
+        let _ = bshare.platform.WinNative.file_flush(st.h_cow_data)
+        let _ = bshare.platform.WinNative.file_close(st.h_cow_data)
+        st.h_cow_data = 0
+    }
+    if (st.h_cow_index != 0) {
+        let _ = bshare.platform.WinNative.file_flush(st.h_cow_index)
+        let _ = bshare.platform.WinNative.file_close(st.h_cow_index)
+        st.h_cow_index = 0
+    }
+}
+
+priv fn is_http_target(ip: str) -> bool {
+    ip.starts_with("http://") || ip.starts_with("https://")
+}
+
+pub fn CowState.ensure_connected(mut st: CowState) -> bool needs { bshare.platform.WinNative } {
+    if (is_http_target(st.host_ip)) {
+        if (st.disk_bytes >= 512) {
+            st.healthy = true
+            return true
+        }
+        let sz = bshare.platform.WinNative.http_head_size(std.bytes.of_str(st.host_ip))
+        if (sz < 512) {
+            st.healthy = false
+            return false
+        }
+        st.disk_bytes = sz - (sz % 512)
+        st.healthy = true
+        return true
+    }
+
+    if (st.nbd_sock != 0 && st.disk_bytes >= 512) { return true }
+
+    let s = bshare.platform.WinNative.tcp_connect(std.bytes.of_str(st.host_ip), bshare.protocol.NBD_PORT, 3000)
+    if (s == 0) {
+        st.healthy = false
+        return false
+    }
+    let _ = bshare.platform.WinNative.tcp_tune(s, 1, 2_097_152)
+
+    // Fixed newstyle handshake
+    let greet = Vec.filled<u8>(18, 0)
+    if (!bshare.win.recv_exact(s, mut greet.items.slice_mut(0, 18), 5000)) {
+        let _ = bshare.platform.WinNative.tcp_close(s)
+        st.healthy = false
+        return false
+    }
+    let opt_magic = bshare.nbd.rd_be64(greet, 8)
+    let gflags = bshare.nbd.rd_be16(greet, 16)
+    if (greet[0] != 'N' || greet[1] != 'B' || greet[2] != 'D' || opt_magic != bshare.nbd.OPT_MAGIC) {
+        let _ = bshare.platform.WinNative.tcp_close(s)
+        st.healthy = false
+        return false
+    }
+
+    let cflags: u32 = 1 | if ((gflags & 2) != 0) { 2 } else { 0 }
+    let cf_buf = std.bytes.Bytes.with_capacity(4)
+    cf_buf.push_u32_be(cflags)
+    if (bshare.platform.WinNative.tcp_send(s, cf_buf.view_of()) != 4) {
+        let _ = bshare.platform.WinNative.tcp_close(s)
+        st.healthy = false
+        return false
+    }
+
+    // NBD_OPT_GO with export name "lanhare"
+    let exp_name = std.bytes.of_str("lanhare")
+    let oreq = std.bytes.Bytes.with_capacity(32)
+    oreq.push_u64_be(bshare.nbd.OPT_MAGIC)
+    oreq.push_u32_be(bshare.nbd.OPT_GO)
+    oreq.push_u32_be((4 + exp_name.len() + 2).to_u32())
+    oreq.push_u32_be(exp_name.len().to_u32())
+    oreq.push_bytes(exp_name)
+    oreq.push_u16_be(0)
+    let oreq_raw = oreq.view_of()
+    if (bshare.platform.WinNative.tcp_send(s, oreq_raw) != oreq_raw.len().to_i32()) {
+        let _ = bshare.platform.WinNative.tcp_close(s)
+        st.healthy = false
+        return false
+    }
+
+    let exported_sz: u64 = 0
+    let done = false
+    let orpl = Vec.filled<u8>(20, 0)
+    while (!done) {
+        if (!bshare.win.recv_exact(s, mut orpl.items.slice_mut(0, 20), 5000)) {
+            let _ = bshare.platform.WinNative.tcp_close(s)
+            st.healthy = false
+            return false
+        }
+        let rmag = bshare.nbd.rd_be64(orpl, 0)
+        let rtype = bshare.nbd.rd_be32(orpl, 12)
+        let dsz = bshare.nbd.rd_be32(orpl, 16)
+        if (rmag != bshare.nbd.REP_MAGIC || dsz > 65_536) {
+            let _ = bshare.platform.WinNative.tcp_close(s)
+            st.healthy = false
+            return false
+        }
+        let rdata = Vec.filled<u8>(dsz.to_u64(), 0)
+        if (dsz > 0 && !bshare.win.recv_exact(s, mut rdata.items.slice_mut(0, dsz.to_u64()), 5000)) {
+            let _ = bshare.platform.WinNative.tcp_close(s)
+            st.healthy = false
+            return false
+        }
+        if (rtype == bshare.nbd.REP_INFO && dsz >= 12) {
+            let itype = bshare.nbd.rd_be16(rdata, 0)
+            if (itype == 0) {
+                exported_sz = bshare.nbd.rd_be64(rdata, 2)
+            }
+        } else if (rtype == bshare.nbd.REP_ACK) {
+            done = true
+        } else if ((rtype & 0x8000_0000) != 0) {
+            let _ = bshare.platform.WinNative.tcp_close(s)
+            st.healthy = false
+            return false
+        }
+    }
+
+    if (exported_sz < 512) {
+        let _ = bshare.platform.WinNative.tcp_close(s)
+        st.healthy = false
+        return false
+    }
+
+    if (st.disk_bytes != 0 && st.disk_bytes != exported_sz) {
+        st.reset_cow_and_cache()
+    }
+    st.disk_bytes = exported_sz
+    save_disk_meta(st.overlay_dir, exported_sz)
+    st.nbd_sock = s
+    st.healthy = true
+    st.reconnects += 1
+    true
+}
+
+pub fn CowState.reset_cow_and_cache(mut st: CowState) needs { bshare.platform.WinNative } {
+    st.cow_map = Map.new()
+    st.cow_next_offset = 0
+    st.cache_order = []
+    st.cache_data = Map.new()
+    let _ = bshare.platform.WinNative.file_truncate(st.h_cow_data, 0)
+    let _ = bshare.platform.WinNative.file_truncate(st.h_cow_index, 0)
+}
+
+priv fn CowState.fetch_chunk(mut st: CowState, chunk_idx: u64) -> Option<Vec<u8>> needs { bshare.platform.WinNative } {
+    let chunk_bytes: u64 = bshare.iscsi.CACHE_CHUNK_SECTORS * 512
+    let byte_off = chunk_idx * chunk_bytes
+    if (byte_off >= st.disk_bytes) { return .None }
+    let read_len = std.num.min(chunk_bytes, st.disk_bytes - byte_off)
+    let buf = Vec.filled<u8>(read_len, 0)
+
+    if (is_http_target(st.host_ip)) {
+        if (!st.ensure_connected()) { return .None }
+        let got = bshare.platform.WinNative.http_read_range(
+            std.bytes.of_str(st.host_ip),
+            byte_off,
+            mut buf.items.slice_mut(0, read_len),
+        )
+        if (got != read_len.to_i32()) {
+            st.healthy = false
+            return .None
+        }
+        st.read_bytes_total += read_len
+        return .Some(move buf)
+    }
+
+    for _attempt in 0..3 {
+        if (!st.ensure_connected()) {
+            bshare.platform.WinNative.sleep_ms(200)
+            continue
+        }
+        let handle = st.next_handle
+        st.next_handle += 1
+        let req = std.bytes.Bytes.with_capacity(28)
+        req.push_u32_be(bshare.nbd.REQ_MAGIC)
+        req.push_u32_be(bshare.nbd.CMD_READ.to_u32())
+        req.push_u64_be(handle)
+        req.push_u64_be(byte_off)
+        req.push_u32_be(read_len.to_u32())
+        let req_raw = req.view_of()
+        if (bshare.platform.WinNative.tcp_send(st.nbd_sock, req_raw) != 28) {
+            let _ = bshare.platform.WinNative.tcp_close(st.nbd_sock)
+            st.nbd_sock = 0
+            st.healthy = false
+            continue
+        }
+        let rpl = Vec.filled<u8>(16, 0)
+        if (!bshare.win.recv_exact(st.nbd_sock, mut rpl.items.slice_mut(0, 16), 8000)) {
+            let _ = bshare.platform.WinNative.tcp_close(st.nbd_sock)
+            st.nbd_sock = 0
+            st.healthy = false
+            continue
+        }
+        let magic = bshare.nbd.rd_be32(rpl, 0)
+        let err = bshare.nbd.rd_be32(rpl, 4)
+        if (magic != bshare.nbd.RPL_MAGIC || err != 0) {
+            let _ = bshare.platform.WinNative.tcp_close(st.nbd_sock)
+            st.nbd_sock = 0
+            st.healthy = false
+            continue
+        }
+        if (!bshare.win.recv_exact(st.nbd_sock, mut buf.items.slice_mut(0, read_len), 15_000)) {
+            let _ = bshare.platform.WinNative.tcp_close(st.nbd_sock)
+            st.nbd_sock = 0
+            st.healthy = false
+            continue
+        }
+        st.read_bytes_total += read_len
+        st.healthy = true
+        return .Some(move buf)
+    }
+    .None
+}
+
+pub fn CowState.read_sectors(mut st: CowState, start_lba: u64, count: u32) -> Option<Vec<u8>> needs { bshare.platform.WinNative } {
+    let total_bytes = count.to_u64() * 512
+    let out = Vec.filled<u8>(total_bytes, 0)
+    if (count == 0) { return .Some(move out) }
+
+    let chunk_secs = bshare.iscsi.CACHE_CHUNK_SECTORS
+    let c0 = start_lba / chunk_secs
+    let c1 = (start_lba + count.to_u64() - 1) / chunk_secs
+
+    for c in c0..=c1 {
+        let have_chunk = st.cache_data.contains(c)
+        if (have_chunk) {
+            st.cache_hits += 1
+        } else {
+            st.cache_misses += 1
+            let .Some(fetched) = st.fetch_chunk(c) else { return .None }
+            if (st.cache_data.len() >= st.max_cache_chunks && !st.cache_order.is_empty()) {
+                let evict = st.cache_order[0]
+                let rest: Vec<u64> = []
+                for j in 1..st.cache_order.len() { rest.push(st.cache_order[j]) }
+                st.cache_order = move rest
+                let _ = st.cache_data.remove(evict)
+            }
+            st.cache_order.push(c)
+            st.cache_data.insert(c, move fetched)
+        }
+
+        let chunk_lba_start = c * chunk_secs
+        let chunk_lba_end = chunk_lba_start + chunk_secs
+        let ov_start = std.num.max(start_lba, chunk_lba_start)
+        let ov_end = std.num.min(start_lba + count.to_u64(), chunk_lba_end)
+        if (st.cache_data.get_view(c) is .Some(cv)) {
+            let dst_off = (ov_start - start_lba) * 512
+            let src_off = (ov_start - chunk_lba_start) * 512
+            let copy_n = (ov_end - ov_start) * 512
+            let avail = if (src_off < cv.len()) { std.num.min(copy_n, cv.len() - src_off) } else { 0 }
+            for i in 0..avail {
+                out[dst_off + i] = cv[src_off + i]
+            }
+        }
+    }
+
+    // Apply local CoW overlays on top of read sectors
+    let sec_buf = Vec.filled<u8>(512, 0)
+    for i in 0..count.to_u64() {
+        let lba = start_lba + i
+        if (st.cow_map.lookup(lba) is .Some(cow_off)) {
+            if (bshare.platform.WinNative.file_read_at(st.h_cow_data, cow_off, mut sec_buf.items.slice_mut(0, 512)) == 512) {
+                let base = i * 512
+                for k in 0..512 { out[base + k] = sec_buf[k] }
+            }
+        }
+    }
+    st.write_stats(false)
+    .Some(move out)
+}
+
+pub fn CowState.write_sectors(mut st: CowState, start_lba: u64, count: u32, src: [u8]) needs { bshare.platform.WinNative } {
+    for i in 0..count.to_u64() {
+        let lba = start_lba + i
+        let is_new = !st.cow_map.contains(lba)
+        let off = match st.cow_map.lookup(lba) {
+            .Some(existing) => existing
+            .None => {
+                let n = st.cow_next_offset
+                st.cow_next_offset += 512
+                st.cow_map.insert(lba, n)
+                n
+            }
+        }
+        let sec = src[(i * 512)..((i + 1) * 512)]
+        let _ = bshare.platform.WinNative.file_write_at(st.h_cow_data, off, sec)
+        if (is_new) {
+            let idx_off = bshare.platform.WinNative.file_size(st.h_cow_index)
+            let rec = bshare.iscsi.encode_cow_idx_rec(lba, off)
+            let _ = bshare.platform.WinNative.file_write_at(st.h_cow_index, idx_off, rec)
+        }
+    }
+    st.write_bytes_total += count.to_u64() * 512
+    st.write_stats(false)
+}
+
+pub fn CowState.flush(mut st: CowState) needs { bshare.platform.WinNative } {
+    let _ = bshare.platform.WinNative.file_flush(st.h_cow_data)
+    let _ = bshare.platform.WinNative.file_flush(st.h_cow_index)
+    st.write_stats(true)
+}
+
+struct IscsiPdu {
+    bhs: Vec<u8>
+    data: Vec<u8>
+}
+
+priv fn recv_pdu(sock: u64, stop_ev: u64) -> Option<IscsiPdu> needs { bshare.platform.WinNative } {
+    let bhs = Vec.filled<u8>(48, 0)
+    loop {
+        if (stop_ev != 0 && bshare.platform.WinNative.event_is_signaled(stop_ev) != 0) {
+            return .None
+        }
+        let r = bshare.platform.WinNative.tcp_recv(sock, mut bhs.items.slice_mut(0, 1), 250)
+        if (r == -2) { continue }
+        if (r <= 0) { return .None }
+        break
+    }
+    if (!bshare.win.recv_exact(sock, mut bhs.items.slice_mut(1, 48), 10_000)) { return .None }
+
+    let ahs_bytes = bhs[4].to_u64() * 4
+    if (ahs_bytes > 0) {
+        if (ahs_bytes > 65_536) { return .None }
+        let ahs = Vec.filled<u8>(ahs_bytes, 0)
+        if (!bshare.win.recv_exact(sock, mut ahs.items.slice_mut(0, ahs_bytes), 10_000)) { return .None }
+    }
+
+    let dsl = bshare.iscsi.rd_be24(bhs, 5)
+    if (dsl > 16_777_216) { return .None }
+    let padded = bshare.iscsi.padded_len(dsl).to_u64()
+    let data: Vec<u8> = []
+    if (padded > 0) {
+        let tmp = Vec.filled<u8>(padded, 0)
+        if (!bshare.win.recv_exact(sock, mut tmp.items.slice_mut(0, padded), 15_000)) { return .None }
+        data = tmp.slice(0, dsl.to_u64())
+    }
+    .Some(IscsiPdu { bhs: move bhs, data: move data })
+}
+
+priv fn send_pdu(sock: u64, bhs: [u8], data: [u8]) -> bool needs { bshare.platform.WinNative } {
+    let pkt = bshare.iscsi.build_pdu(bhs, data)
+    bshare.platform.WinNative.tcp_send(sock, pkt) == pkt.len().to_i32()
+}
+
+struct ConnCtx {
+    sock: u64
+    stop_ev: u64
+    listen_port: u16
+    stat_sn: u32 = 0
+    exp_cmd_sn: u32 = 0
+    max_burst_len: u32 = 262_144
+    next_ttt: u32 = 1
+    full_feature: bool = false
+    is_discovery: bool = false
+    tpgt_sent: bool = false
+    tsih: u16 = 1
+}
+
+priv fn ConnCtx.advance_sn(mut c: ConnCtx, bhs: [u8]) {
+    let imm = (bhs[0] & 0x40) != 0
+    if (!imm) {
+        let cmd_sn = bshare.iscsi.rd_be32(bhs, 24)
+        let next = cmd_sn + 1
+        if (next > c.exp_cmd_sn || (c.exp_cmd_sn - next) > 0x8000_0000) {
+            c.exp_cmd_sn = next
+        }
+    }
+}
+
+priv fn ConnCtx.send_scsi_resp(mut c: ConnCtx, itt: u32, edtl: u32, sent: u32, status: u8, sense: [u8]) -> bool needs { bshare.platform.WinNative } {
+    let bhs = Vec.filled<u8>(48, 0)
+    bhs[0] = bshare.iscsi.OP_SCSI_RESP
+    bhs[1] = 0x80
+    if (sent < edtl) { bhs[1] = bhs[1] | 0x02 }
+    bhs[3] = status
+    let s = bhs.items.slice_mut(0, 48)
+    bshare.iscsi.wr_be32(mut s, 16, itt)
+    bshare.iscsi.wr_be32(mut s, 24, c.stat_sn)
+    c.stat_sn += 1
+    bshare.iscsi.wr_be32(mut s, 28, c.exp_cmd_sn)
+    bshare.iscsi.wr_be32(mut s, 32, c.exp_cmd_sn + 64)
+    if (sent < edtl) {
+        bshare.iscsi.wr_be32(mut s, 44, edtl - sent)
+    }
+    if (!sense.is_empty()) {
+        let data = std.bytes.Bytes.with_capacity(2 + sense.len())
+        data.push_u16_be(sense.len().to_u16())
+        data.push_bytes(sense)
+        return send_pdu(c.sock, bhs, data.view_of())
+    }
+    send_pdu(c.sock, bhs, [])
+}
+
+priv fn ConnCtx.send_check_cond(mut c: ConnCtx, itt: u32, edtl: u32, skey: u8, asc: u8, ascq: u8) -> bool needs { bshare.platform.WinNative } {
+    let sense = Vec.filled<u8>(18, 0)
+    sense[0] = 0x70
+    sense[2] = skey
+    sense[7] = 10
+    sense[12] = asc
+    sense[13] = ascq
+    c.send_scsi_resp(itt, edtl, 0, 0x02, sense)
+}
+
+priv fn ConnCtx.send_data_in_and_good(mut c: ConnCtx, itt: u32, edtl: u32, data: [u8]) -> bool needs { bshare.platform.WinNative } {
+    let send_len = if (edtl > 0) { std.num.min(edtl.to_u64(), data.len()) } else { data.len() }
+    let max_seg: u64 = 262_144
+    let off: u64 = 0
+    let data_sn: u32 = 0
+    while (off < send_len) {
+        let chunk = std.num.min(max_seg, send_len - off)
+        let is_last = (off + chunk) >= send_len
+        let bhs = Vec.filled<u8>(48, 0)
+        bhs[0] = bshare.iscsi.OP_DATA_IN
+        bhs[1] = if (is_last) { 0x81 } else { 0x00 } // F=1 | S=1 on final PDU
+        if (is_last && send_len < edtl.to_u64()) {
+            bhs[1] = bhs[1] | 0x02
+        }
+        bhs[3] = 0x00
+        let s = bhs.items.slice_mut(0, 48)
+        bshare.iscsi.wr_be32(mut s, 16, itt)
+        bshare.iscsi.wr_be32(mut s, 20, 0xFFFF_FFFF)
+        if (is_last) {
+            bshare.iscsi.wr_be32(mut s, 24, c.stat_sn)
+            c.stat_sn += 1
+        }
+        bshare.iscsi.wr_be32(mut s, 28, c.exp_cmd_sn)
+        bshare.iscsi.wr_be32(mut s, 32, c.exp_cmd_sn + 64)
+        bshare.iscsi.wr_be32(mut s, 36, data_sn)
+        data_sn += 1
+        bshare.iscsi.wr_be32(mut s, 40, off.to_u32())
+        if (is_last && send_len < edtl.to_u64()) {
+            bshare.iscsi.wr_be32(mut s, 44, (edtl.to_u64() - send_len).to_u32())
+        }
+        if (!send_pdu(c.sock, bhs, data[off..(off + chunk)])) { return false }
+        off += chunk
+    }
+    if (send_len == 0) {
+        return c.send_scsi_resp(itt, edtl, 0, 0x00, [])
+    }
+    true
+}
+
+priv fn serve_iscsi_conn(sock: u64, listen_port: u16, stop_ev: u64, mut st: CowState) needs { bshare.platform.WinNative } {
+    defer {
+        let _ = bshare.platform.WinNative.tcp_shutdown(sock)
+        let _ = bshare.platform.WinNative.tcp_close(sock)
+    }
+    let _ = bshare.platform.WinNative.tcp_tune(sock, 1, 2_097_152)
+    let c = ConnCtx { sock, stop_ev, listen_port }
+
+    loop {
+        let .Some(pdu) = recv_pdu(sock, stop_ev) else { break }
+        let op = pdu.bhs[0] & 0x3F
+
+        if (!c.full_feature) {
+            if (op != bshare.iscsi.OP_LOGIN_REQ) { break }
+            let flags = pdu.bhs[1]
+            let transit = (flags & 0x80) != 0
+            let csg = (flags >> 2) & 0x03
+            let nsg = flags & 0x03
+            let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
+            let cmd_sn = bshare.iscsi.rd_be32(pdu.bhs, 24)
+            if (c.stat_sn == 0) { c.exp_cmd_sn = cmd_sn }
+
+            let kvs = bshare.iscsi.parse_text_kv(pdu.data)
+            let resp = std.bytes.Bytes.new()
+            let scls: u8 = 0
+            let sdet: u8 = 0
+            for i in 0..kvs.len() {
+                let kv = kvs[i]
+                if (kv.key == "SessionType" && bshare.protocol.equals_ci(kv.val, "Discovery")) {
+                    c.is_discovery = true
+                } else if (kv.key == "TargetName" && !bshare.protocol.equals_ci(kv.val, st.target_iqn)) {
+                    scls = 0x02
+                    sdet = 0x03
+                } else if (kv.key == "AuthMethod") {
+                    bshare.iscsi.append_kv(mut resp, "AuthMethod", "None")
+                } else if (kv.key == "HeaderDigest") {
+                    bshare.iscsi.append_kv(mut resp, "HeaderDigest", "None")
+                } else if (kv.key == "DataDigest") {
+                    bshare.iscsi.append_kv(mut resp, "DataDigest", "None")
+                } else if (kv.key == "MaxRecvDataSegmentLength") {
+                    bshare.iscsi.append_kv(mut resp, "MaxRecvDataSegmentLength", "262144")
+                } else if (kv.key == "DefaultTime2Wait") {
+                    bshare.iscsi.append_kv(mut resp, "DefaultTime2Wait", "2")
+                } else if (kv.key == "DefaultTime2Retain") {
+                    bshare.iscsi.append_kv(mut resp, "DefaultTime2Retain", "0")
+                } else if (kv.key == "ErrorRecoveryLevel") {
+                    bshare.iscsi.append_kv(mut resp, "ErrorRecoveryLevel", "0")
+                } else if (kv.key == "InitialR2T") {
+                    bshare.iscsi.append_kv(mut resp, "InitialR2T", "Yes")
+                } else if (kv.key == "ImmediateData") {
+                    bshare.iscsi.append_kv(mut resp, "ImmediateData", "Yes")
+                } else if (kv.key == "MaxBurstLength") {
+                    let v = std.num.parse_u64(kv.val) catch { _ => 262_144 }
+                    let clamped = std.num.clamp(v, 4096, 1_048_576).to_u32()
+                    c.max_burst_len = clamped
+                    bshare.iscsi.append_kv(mut resp, "MaxBurstLength", "${clamped}")
+                } else if (kv.key == "FirstBurstLength") {
+                    let v = std.num.parse_u64(kv.val) catch { _ => 262_144 }
+                    let clamped = std.num.clamp(v, 4096, 262_144)
+                    bshare.iscsi.append_kv(mut resp, "FirstBurstLength", "${clamped}")
+                } else if (kv.key == "MaxOutstandingR2T") {
+                    bshare.iscsi.append_kv(mut resp, "MaxOutstandingR2T", "1")
+                } else if (kv.key == "DataPDUInOrder") {
+                    bshare.iscsi.append_kv(mut resp, "DataPDUInOrder", "Yes")
+                } else if (kv.key == "DataSequenceInOrder") {
+                    bshare.iscsi.append_kv(mut resp, "DataSequenceInOrder", "Yes")
+                } else if (kv.key == "MaxConnections") {
+                    bshare.iscsi.append_kv(mut resp, "MaxConnections", "1")
+                } else if (kv.key == "IFMarker") {
+                    bshare.iscsi.append_kv(mut resp, "IFMarker", "No")
+                } else if (kv.key == "OFMarker") {
+                    bshare.iscsi.append_kv(mut resp, "OFMarker", "No")
+                }
+            }
+            if (scls == 0 && !c.tpgt_sent && !c.is_discovery) {
+                bshare.iscsi.append_kv(mut resp, "TargetPortalGroupTag", "1")
+                c.tpgt_sent = true
+            }
+            let entering = scls == 0 && transit && nsg == 3
+            if (entering) {
+                c.full_feature = true
+                if (!c.is_discovery) { let _ = st.ensure_connected() }
+            }
+            let rbhs = Vec.filled<u8>(48, 0)
+            rbhs[0] = bshare.iscsi.OP_LOGIN_RESP
+            rbhs[1] = (if (transit) { 0x80 } else { 0x00 }) | ((csg & 3) << 2) | (nsg & 3)
+            for i in 8..14 { rbhs[i] = pdu.bhs[i] }
+            let rs = rbhs.items.slice_mut(0, 48)
+            bshare.iscsi.wr_be16(mut rs, 14, if (entering) { c.tsih } else { 0 })
+            bshare.iscsi.wr_be32(mut rs, 16, itt)
+            bshare.iscsi.wr_be32(mut rs, 24, c.stat_sn)
+            c.stat_sn += 1
+            bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
+            bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + if (entering) { 64 } else { 0 })
+            rbhs[36] = scls
+            rbhs[37] = sdet
+            if (!send_pdu(sock, rbhs, resp.view_of())) { break }
+            continue
+        }
+
+        if (op == bshare.iscsi.OP_NOP_OUT) {
+            c.advance_sn(pdu.bhs)
+            let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
+            if (itt == 0xFFFF_FFFF) { continue }
+            let rbhs = Vec.filled<u8>(48, 0)
+            rbhs[0] = bshare.iscsi.OP_NOP_IN
+            rbhs[1] = 0x80
+            let rs = rbhs.items.slice_mut(0, 48)
+            bshare.iscsi.wr_be32(mut rs, 16, itt)
+            bshare.iscsi.wr_be32(mut rs, 20, 0xFFFF_FFFF)
+            bshare.iscsi.wr_be32(mut rs, 24, c.stat_sn)
+            c.stat_sn += 1
+            bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
+            bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + 64)
+            if (!send_pdu(sock, rbhs, pdu.data)) { break }
+            continue
+        }
+
+        if (op == bshare.iscsi.OP_TEXT_REQ) {
+            c.advance_sn(pdu.bhs)
+            let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
+            let kvs = bshare.iscsi.parse_text_kv(pdu.data)
+            let resp = std.bytes.Bytes.new()
+            for i in 0..kvs.len() {
+                if (kvs[i].key == "SendTargets") {
+                    bshare.iscsi.append_kv(mut resp, "TargetName", st.target_iqn)
+                    bshare.iscsi.append_kv(mut resp, "TargetAddress", "127.0.0.1:${listen_port},1")
+                }
+            }
+            let rbhs = Vec.filled<u8>(48, 0)
+            rbhs[0] = bshare.iscsi.OP_TEXT_RESP
+            rbhs[1] = 0x80
+            let rs = rbhs.items.slice_mut(0, 48)
+            bshare.iscsi.wr_be32(mut rs, 16, itt)
+            bshare.iscsi.wr_be32(mut rs, 20, 0xFFFF_FFFF)
+            bshare.iscsi.wr_be32(mut rs, 24, c.stat_sn)
+            c.stat_sn += 1
+            bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
+            bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + 64)
+            if (!send_pdu(sock, rbhs, resp.view_of())) { break }
+            continue
+        }
+
+        if (op == bshare.iscsi.OP_LOGOUT_REQ) {
+            c.advance_sn(pdu.bhs)
+            let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
+            let rbhs = Vec.filled<u8>(48, 0)
+            rbhs[0] = bshare.iscsi.OP_LOGOUT_RESP
+            rbhs[1] = 0x80
+            let rs = rbhs.items.slice_mut(0, 48)
+            bshare.iscsi.wr_be32(mut rs, 16, itt)
+            bshare.iscsi.wr_be32(mut rs, 24, c.stat_sn)
+            c.stat_sn += 1
+            bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
+            bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + 64)
+            let _ = send_pdu(sock, rbhs, [])
+            break
+        }
+
+        if (op != bshare.iscsi.OP_SCSI_CMD) { break }
+        c.advance_sn(pdu.bhs)
+        let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
+        let edtl = bshare.iscsi.rd_be32(pdu.bhs, 20)
+        let lun = bshare.iscsi.rd_be64(pdu.bhs, 8)
+        let cdb = pdu.bhs[32..48]
+        let scsi_op = cdb[0]
+
+        if (lun != 0 && scsi_op != 0x12 && scsi_op != 0xA0 && scsi_op != 0x03) {
+            if (!c.send_check_cond(itt, edtl, 0x05, 0x25, 0x00)) { break }
+            continue
+        }
+
+        if (scsi_op == 0x00) { // TEST UNIT READY
+            if (st.disk_bytes < 512 && !st.ensure_connected()) {
+                if (!c.send_check_cond(itt, edtl, 0x02, 0x04, 0x01)) { break }
+            } else {
+                if (!c.send_scsi_resp(itt, edtl, 0, 0x00, [])) { break }
+            }
+        } else if (scsi_op == 0x03) { // REQUEST SENSE
+            let sense = Vec.filled<u8>(18, 0)
+            sense[0] = 0x70
+            sense[7] = 10
+            if (!c.send_data_in_and_good(itt, edtl, sense)) { break }
+        } else if (scsi_op == 0x12) { // INQUIRY
+            let evpd = (cdb[1] & 0x01) != 0
+            let page = cdb[2]
+            if (!evpd) {
+                let inq = bshare.iscsi.build_inquiry_std(lun == 0)
+                if (!c.send_data_in_and_good(itt, edtl, inq)) { break }
+            } else if (page == 0x00) {
+                let vpd = Vec.filled<u8>(8, 0)
+                vpd[0] = if (lun == 0) { 0x00 } else { 0x7F }
+                vpd[3] = 4
+                vpd[5] = 0x80
+                vpd[6] = 0x83
+                vpd[7] = 0xB0
+                if (!c.send_data_in_and_good(itt, edtl, vpd)) { break }
+            } else if (page == 0x80) {
+                let vpd = Vec.filled<u8>(20, 0)
+                vpd[0] = if (lun == 0) { 0x00 } else { 0x7F }
+                vpd[1] = 0x80
+                vpd[3] = 16
+                let ser = std.bytes.of_str("LANHARE-COW-0001")
+                for i in 0..16 { vpd[4 + i] = ser[i] }
+                if (!c.send_data_in_and_good(itt, edtl, vpd)) { break }
+            } else if (page == 0x83) {
+                let vpd = bshare.iscsi.build_inquiry_vpd83(lun == 0)
+                if (!c.send_data_in_and_good(itt, edtl, vpd)) { break }
+            } else if (page == 0xB0) {
+                let vpd = bshare.iscsi.build_inquiry_vpd_b0(lun == 0)
+                if (!c.send_data_in_and_good(itt, edtl, vpd)) { break }
+            } else {
+                if (!c.send_check_cond(itt, edtl, 0x05, 0x24, 0x00)) { break }
+            }
+        } else if (scsi_op == 0xA0) { // REPORT LUNS
+            let rl = Vec.filled<u8>(16, 0)
+            bshare.iscsi.wr_be32(mut rl.items.slice_mut(0, 16), 0, 8)
+            if (!c.send_data_in_and_good(itt, edtl, rl)) { break }
+        } else if (scsi_op == 0x25) { // READ CAPACITY (10)
+            let _ = st.ensure_connected()
+            if (st.disk_bytes < 512) {
+                if (!c.send_check_cond(itt, edtl, 0x02, 0x04, 0x01)) { break }
+            } else {
+                let last_lba = (st.disk_bytes / 512) - 1
+                let rc = Vec.filled<u8>(8, 0)
+                let rs = rc.items.slice_mut(0, 8)
+                bshare.iscsi.wr_be32(mut rs, 0, if (last_lba >= 0xFFFF_FFFF) { 0xFFFF_FFFF } else { last_lba.to_u32() })
+                bshare.iscsi.wr_be32(mut rs, 4, 512)
+                if (!c.send_data_in_and_good(itt, edtl, rc)) { break }
+            }
+        } else if (scsi_op == 0x9E && (cdb[1] & 0x1F) == 0x10) { // READ CAPACITY (16)
+            let _ = st.ensure_connected()
+            if (st.disk_bytes < 512) {
+                if (!c.send_check_cond(itt, edtl, 0x02, 0x04, 0x01)) { break }
+            } else {
+                let last_lba = (st.disk_bytes / 512) - 1
+                let rc = Vec.filled<u8>(32, 0)
+                let rs = rc.items.slice_mut(0, 32)
+                bshare.iscsi.wr_be64(mut rs, 0, last_lba)
+                bshare.iscsi.wr_be32(mut rs, 8, 512)
+                if (!c.send_data_in_and_good(itt, edtl, rc)) { break }
+            }
+        } else if (scsi_op == 0x1A || scsi_op == 0x5A) { // MODE SENSE (6/10)
+            let pc = cdb[2] & 0x3F
+            let inc_cache = pc == 0x08 || pc == 0x3F
+            let ms = if (scsi_op == 0x1A) {
+                let b = Vec.filled<u8>(if (inc_cache) { 24 } else { 4 }, 0)
+                b[0] = (b.len() - 1).to_u8()
+                if (inc_cache) { b[4] = 0x08; b[5] = 0x12; b[6] = 0x04 }
+                move b
+            } else {
+                let b = Vec.filled<u8>(if (inc_cache) { 28 } else { 8 }, 0)
+                let blen = b.len()
+                bshare.iscsi.wr_be16(mut b.items.slice_mut(0, blen), 0, (blen - 2).to_u16())
+                if (inc_cache) { b[8] = 0x08; b[9] = 0x12; b[10] = 0x04 }
+                move b
+            }
+            if (!c.send_data_in_and_good(itt, edtl, ms)) { break }
+        } else if (scsi_op == 0x08 || scsi_op == 0x28 || scsi_op == 0x88) { // READ (6/10/16)
+            let .Some(rng) = bshare.iscsi.decode_rw_cdb(cdb) else { break }
+            let total_blocks = st.disk_bytes / 512
+            if (rng.lba + rng.count.to_u64() > total_blocks) {
+                if (!c.send_check_cond(itt, edtl, 0x05, 0x21, 0x00)) { break }
+                continue
+            }
+            match st.read_sectors(rng.lba, rng.count) {
+                .Some(buf) => {
+                    if (!c.send_data_in_and_good(itt, edtl, buf)) { break }
+                }
+                .None => {
+                    if (!c.send_check_cond(itt, edtl, 0x02, 0x04, 0x01)) { break }
+                }
+            }
+        } else if (scsi_op == 0x0A || scsi_op == 0x2A || scsi_op == 0x8A) { // WRITE (6/10/16) -> Local CoW only!
+            let .Some(rng) = bshare.iscsi.decode_rw_cdb(cdb) else { break }
+            let total_bytes = rng.count.to_u64() * 512
+            let wbuf = Vec.filled<u8>(total_bytes, 0)
+            let got: u64 = 0
+            if (!pdu.data.is_empty()) {
+                let take = std.num.min(total_bytes, pdu.data.len())
+                for i in 0..take { wbuf[i] = pdu.data[i] }
+                got = take
+            }
+            let ok_w = true
+            let r2t_sn: u32 = 0
+            while (got < total_bytes && ok_w) {
+                let chunk = std.num.min(c.max_burst_len.to_u64(), total_bytes - got)
+                let ttt = c.next_ttt
+                c.next_ttt += 1
+                let r2t = Vec.filled<u8>(48, 0)
+                r2t[0] = bshare.iscsi.OP_R2T
+                r2t[1] = 0x80
+                for i in 8..16 { r2t[i] = pdu.bhs[i] }
+                let rs = r2t.items.slice_mut(0, 48)
+                bshare.iscsi.wr_be32(mut rs, 16, itt)
+                bshare.iscsi.wr_be32(mut rs, 20, ttt)
+                bshare.iscsi.wr_be32(mut rs, 24, c.stat_sn)
+                bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
+                bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + 64)
+                bshare.iscsi.wr_be32(mut rs, 36, r2t_sn)
+                r2t_sn += 1
+                bshare.iscsi.wr_be32(mut rs, 40, got.to_u32())
+                bshare.iscsi.wr_be32(mut rs, 44, chunk.to_u32())
+                if (!send_pdu(sock, r2t, [])) { ok_w = false; break }
+
+                let burst_got: u64 = 0
+                while (burst_got < chunk) {
+                    let .Some(dpdu) = recv_pdu(sock, stop_ev) else { ok_w = false; break }
+                    let dop = dpdu.bhs[0] & 0x3F
+                    if (dop == bshare.iscsi.OP_DATA_OUT) {
+                        let d_off = bshare.iscsi.rd_be32(dpdu.bhs, 40).to_u64()
+                        let dlen = dpdu.data.len()
+                        if (d_off + dlen > total_bytes) { ok_w = false; break }
+                        for i in 0..dlen { wbuf[d_off + i] = dpdu.data[i] }
+                        burst_got += dlen
+                        got = std.num.max(got, d_off + dlen)
+                    }
+                }
+            }
+            if (!ok_w) { break }
+            st.write_sectors(rng.lba, rng.count, wbuf)
+            if (!c.send_scsi_resp(itt, edtl, total_bytes.to_u32(), 0x00, [])) { break }
+        } else if (scsi_op == 0x35 || scsi_op == 0x91) { // SYNCHRONIZE CACHE (10/16)
+            st.flush()
+            if (!c.send_scsi_resp(itt, edtl, 0, 0x00, [])) { break }
+        } else if (scsi_op == 0x1B || scsi_op == 0x1E || scsi_op == 0x2F) {
+            if (!c.send_scsi_resp(itt, edtl, 0, 0x00, [])) { break }
+        } else {
+            if (!c.send_check_cond(itt, edtl, 0x05, 0x20, 0x00)) { break }
+        }
+    }
+    st.write_stats(true)
+}
+
+/// Detached loopback iSCSI Copy-on-Write proxy entrypoint (`--iscsi-proxy`).
+pub fn run_proxy(
+    host_ip: str,
+    overlay_dir: str,
+    target_iqn: str,
+    listen_port: u16,
+    stop_event_name: str,
+) -> u8 needs { bshare.platform.WinNative } {
+    let _ = bshare.platform.WinNative.net_init()
+    let stop_ev = bshare.platform.WinNative.create_event(std.bytes.of_str(stop_event_name))
+    let .Ok(st) = CowState.open(host_ip, overlay_dir, target_iqn) else {
+        if (stop_ev != 0) { let _ = bshare.platform.WinNative.close_event(stop_ev) }
+        return 2
+    }
+    let _ = st.ensure_connected()
+    st.write_stats(true)
+
+    let port = if (listen_port == 0) { bshare.protocol.ISCSI_PORT } else { listen_port }
+    let lsock = bshare.platform.WinNative.tcp_listen(port, 1) // loopback only (127.0.0.1)
+    if (lsock == 0) {
+        st.close()
+        if (stop_ev != 0) { let _ = bshare.platform.WinNative.close_event(stop_ev) }
+        return 4
+    }
+
+    let ip_buf = Vec.filled<u8>(64, 0)
+    let ip_len = Vec.filled<u32>(1, 0)
+    loop {
+        if (stop_ev != 0 && bshare.platform.WinNative.event_is_signaled(stop_ev) != 0) { break }
+        let cs = bshare.platform.WinNative.tcp_accept(
+            lsock,
+            mut ip_buf.items.slice_mut(0, 64),
+            mut ip_len.items.slice_mut(0, 1),
+        )
+        if (cs != 0) {
+            serve_iscsi_conn(cs, port, stop_ev, mut st)
+        }
+    }
+
+    let _ = bshare.platform.WinNative.tcp_close(lsock)
+    st.close()
+    if (stop_ev != 0) { let _ = bshare.platform.WinNative.close_event(stop_ev) }
+    0
+}

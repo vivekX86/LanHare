@@ -185,6 +185,8 @@ static volatile LONG g_wsa_ready = 0;
 
 int32_t bsw_net_init(void) {
     if (InterlockedCompareExchange(&g_wsa_ready, 1, 0) == 0) {
+        // Prevent blocking Windows critical-error dialogs when probing offline/virtual drives
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
         WSADATA wsa;
         if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
             InterlockedExchange(&g_wsa_ready, 0);
@@ -760,22 +762,24 @@ int32_t bsw_get_system_drives_json(uint8_t *out, size_t out_len) {
         }
 
         int is_vhd = 0;
-        wchar_t raw_path[8] = { L'\\', L'\\', L'.', L'\\', letter, L':', L'\0', L'\0' };
-        HANDLE hv = CreateFileW(raw_path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        if (hv != INVALID_HANDLE_VALUE) {
-            STORAGE_PROPERTY_QUERY q;
-            memset(&q, 0, sizeof(q));
-            q.PropertyId = StorageDeviceProperty;
-            q.QueryType = PropertyStandardQuery;
-            uint8_t qbuf[512];
-            memset(qbuf, 0, sizeof(qbuf));
-            DWORD ret = 0;
-            if (DeviceIoControl(hv, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), qbuf, sizeof(qbuf), &ret, NULL) &&
-                ret >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
-                STORAGE_DEVICE_DESCRIPTOR *d = (STORAGE_DEVICE_DESCRIPTOR *)qbuf;
-                if (d->BusType == 15) is_vhd = 1;
+        if (!is_subst) {
+            wchar_t raw_path[8] = { L'\\', L'\\', L'.', L'\\', letter, L':', L'\0', L'\0' };
+            HANDLE hv = CreateFileW(raw_path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+            if (hv != INVALID_HANDLE_VALUE) {
+                STORAGE_PROPERTY_QUERY q;
+                memset(&q, 0, sizeof(q));
+                q.PropertyId = StorageDeviceProperty;
+                q.QueryType = PropertyStandardQuery;
+                uint8_t qbuf[512];
+                memset(qbuf, 0, sizeof(qbuf));
+                DWORD ret = 0;
+                if (DeviceIoControl(hv, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), qbuf, sizeof(qbuf), &ret, NULL) &&
+                    ret >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
+                    STORAGE_DEVICE_DESCRIPTOR *d = (STORAGE_DEVICE_DESCRIPTOR *)qbuf;
+                    if (d->BusType == 15) is_vhd = 1;
+                }
+                CloseHandle(hv);
             }
-            CloseHandle(hv);
         }
 
         wchar_t label[256] = {0};
@@ -936,18 +940,25 @@ int32_t bsw_unmap_subst_drive(const uint8_t *letter, size_t letter_len) {
     if (!letter || letter_len < 1 || !isalpha((unsigned char)letter[0])) return -1;
     wchar_t ch = (wchar_t)toupper((unsigned char)letter[0]);
     wchar_t dc[3] = { ch, L':', L'\0' };
-    if (!is_dos_subst_w(dc)) return -2;
+    int elev = is_elevated_token();
+    int had_elev = is_dos_subst_w(dc);
+    if (!had_elev && !elev) return -2;
 
-    (void)DefineDosDeviceW(DDD_REMOVE_DEFINITION, dc, NULL);
-    if (is_dos_subst_w(dc) && is_elevated_token()) {
+    if (had_elev) {
+        (void)DefineDosDeviceW(DDD_REMOVE_DEFINITION, dc, NULL);
+    }
+    int desk_ok = 0;
+    if (elev) {
+        // Also remove any mapping owned by the non-elevated Explorer desktop token
         wchar_t params[32];
         swprintf(params, 32, L"%ls /D", dc);
-        (void)run_in_desktop_shell_w(L"subst.exe", params);
+        desk_ok = run_in_desktop_shell_w(L"subst.exe", params);
         if (is_dos_subst_w(dc)) {
             (void)DefineDosDeviceW(DDD_REMOVE_DEFINITION, dc, NULL);
         }
     }
-    return is_dos_subst_w(dc) ? -3 : 0;
+    if (is_dos_subst_w(dc)) return -3;
+    return (had_elev || desk_ok) ? 0 : -2;
 }
 
 #pragma pack(push, 1)
@@ -1864,22 +1875,41 @@ int32_t bsw_run_ps_hidden(const uint8_t *script, size_t script_len, int32_t elev
         sei.lpParameters = params;
         sei.nShow = SW_HIDE;
         if (ShellExecuteExW(&sei) && sei.hProcess) {
-            WaitForSingleObject(sei.hProcess, 120000);
+            DWORD w = WaitForSingleObject(sei.hProcess, 30000);
             DWORD ec = 1;
-            GetExitCodeProcess(sei.hProcess, &ec);
+            if (w == WAIT_OBJECT_0) {
+                GetExitCodeProcess(sei.hProcess, &ec);
+            }
             CloseHandle(sei.hProcess);
-            rc = (ec == 0) ? 0 : -1;
+            rc = (w == WAIT_OBJECT_0 && ec == 0) ? 0 : -1;
+        }
+    } else if (elevated) {
+        // Skip blocking stdout pipe on elevated storage scripts so a slow cmdlet never deadlocks ReadFile
+        wchar_t cmd[MAX_PATH + 120];
+        swprintf(cmd, MAX_PATH + 120, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%ls\"", path);
+        STARTUPINFOW si;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi;
+        memset(&pi, 0, sizeof(pi));
+        if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            DWORD w = WaitForSingleObject(pi.hProcess, 30000);
+            DWORD ec = 1;
+            if (w == WAIT_OBJECT_0) {
+                GetExitCodeProcess(pi.hProcess, &ec);
+            }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            rc = (w == WAIT_OBJECT_0 && ec == 0) ? 0 : -1;
         }
     } else {
         wchar_t cmd[MAX_PATH + 120];
         swprintf(cmd, MAX_PATH + 120, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%ls\"", path);
         DWORD ec = 1;
         int n = run_hidden_capture(cmd, out, out_len, &ec);
-        if (elevated) {
-            rc = (ec == 0) ? 0 : -1;
-        } else {
-            rc = (n >= 0) ? (int32_t)n : -1;
-        }
+        rc = (n >= 0) ? (int32_t)n : -1;
     }
     DeleteFileW(path);
     return rc;
@@ -1985,7 +2015,8 @@ int32_t bsw_notify_drive_change(int32_t added, const uint8_t *root_path, size_t 
 }
 
 int32_t bsw_notify_assoc_changed(void) {
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+    // Avoid SHCNE_ASSOCCHANGED: it forces Explorer to synchronously re-probe every drive/icon
+    // and can deadlock the shell while an iSCSI disk is mounting or tearing down.
     return 0;
 }
 

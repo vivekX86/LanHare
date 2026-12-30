@@ -595,8 +595,104 @@ priv fn ps_escape_single(s: str) -> str {
     s.replace("'", "''")
 }
 
+pub const RECONNECT_GRACE_MS: u64 = 15_000
+
+priv fn is_lanhare_clients_target(tgt: str) -> bool {
+    let low = bshare.protocol.ascii_lower(tgt)
+    low.contains("\\lanhare\\clients") ||
+        low.contains("\\lanhare_data\\clients") ||
+        low.contains("\\gamedata\\clients")
+}
+
+priv fn record_mapped_letter(letter: str) needs { bshare.platform.WinNative } {
+    let .Some(dc) = bshare.protocol.normalize_drive_letter(letter) else { return }
+    let cur = bshare.win.reg_get(bshare.protocol.REG_KEY_BSHARE, "MappedLetters")
+    let parts = cur.split(",")
+    for i in 0..parts.len() {
+        if (bshare.protocol.equals_ci(parts[i].trim(), dc)) { return }
+    }
+    let next = if (cur.trim().is_empty()) { dc } else { "${cur.trim()},${dc}" }
+    let _ = bshare.win.reg_set(bshare.protocol.REG_KEY_BSHARE, "MappedLetters", next)
+}
+
+/// Removes `extra_letter`, every letter recorded in `MappedLetters`, and every subst drive
+/// pointing into LanHare's `clients` view (in both elevated and Explorer desktop tokens).
+pub fn cleanup_stale_client_substs(extra_letter: str) needs { bshare.platform.WinNative } {
+    let to_clean: Vec<str> = []
+    if (bshare.protocol.normalize_drive_letter(extra_letter) is .Some(dc)) {
+        to_clean.push(dc)
+    }
+    let saved = bshare.win.reg_get(bshare.protocol.REG_KEY_BSHARE, "MappedLetters")
+    let parts = saved.split(",")
+    for i in 0..parts.len() {
+        if (bshare.protocol.normalize_drive_letter(parts[i].trim()) is .Some(dc)) {
+            let dup = false
+            for j in 0..to_clean.len() {
+                if (to_clean[j] == dc) { dup = true; break }
+            }
+            if (!dup) { to_clean.push(dc) }
+        }
+    }
+    let buf = Vec.filled<u8>(1024, 0)
+    let letters = "DEFGHIJKLMNOPQRSTUVWXYZ"
+    for i in 0..letters.len() {
+        let ch = letters.byte(i)
+        let sb = std.bytes.Bytes.with_capacity(2)
+        sb.push_byte(ch)
+        sb.push_byte(':')
+        let dc = sb.to_str() catch { _ => "" }
+        if (dc.is_empty()) { continue }
+        let n = bshare.platform.WinNative.query_dos_device(std.bytes.of_str(dc), mut buf.items.slice_mut(0, 1024))
+        if (n > 0) {
+            let tgt = bshare.win.read_str_from_buf(buf, n)
+            if (is_lanhare_clients_target(tgt)) {
+                let dup = false
+                for j in 0..to_clean.len() {
+                    if (to_clean[j] == dc) { dup = true; break }
+                }
+                if (!dup) { to_clean.push(dc) }
+            }
+        }
+    }
+    for i in 0..to_clean.len() {
+        let dc = to_clean[i].clone()
+        let _ = bshare.platform.WinNative.unmap_subst_drive(std.bytes.of_str(dc))
+        let _ = bshare.platform.WinNative.notify_drive_change(0, std.bytes.of_str("${dc}\\"))
+    }
+    let _ = bshare.win.reg_set(bshare.protocol.REG_KEY_BSHARE, "MappedLetters", "")
+}
+
+/// Disconnects all LanHare iSCSI sessions FIRST (so Windows aborts pending IRPs without hanging on
+/// a dead LUN), removes the loopback portal, waits for disks to vanish, and only then kills any
+/// orphaned `--iscsi-proxy` process if zero LanHare disks/sessions remain.
+priv fn cleanup_iscsi_targets() needs { bshare.platform.WinNative } {
+    let ps_b = std.bytes.Bytes.new()
+    ps_b.push_str("$$ErrorActionPreference='SilentlyContinue'\r\n")
+    ps_b.push_str("$$iqn='${bshare.protocol.ISCSI_TARGET_IQN}'\r\n")
+    ps_b.push_str("$$sess=@(Get-IscsiSession|Where-Object{$$_.TargetNodeAddress -eq $$iqn})\r\n")
+    ps_b.push_str("foreach($$s in $$sess){\r\n")
+    ps_b.push_str("  Disconnect-IscsiTarget -SessionIdentifier $$s.SessionIdentifier -Confirm:$$false\r\n")
+    ps_b.push_str("  if(Get-IscsiSession -SessionIdentifier $$s.SessionIdentifier){& iscsicli.exe LogoutTarget $$s.SessionIdentifier|Out-Null}\r\n")
+    ps_b.push_str("}\r\n")
+    ps_b.push_str("Remove-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260 -Confirm:$$false\r\n")
+    ps_b.push_str("$$gone=$$false\r\n")
+    ps_b.push_str("for($$i=0;$$i -lt 16;$$i++){\r\n")
+    ps_b.push_str("  $$left=@(Get-Disk|Where-Object{$$_.BusType -eq 'iSCSI' -and ($$_.Model -like '*LANHARE*' -or $$_.FriendlyName -like '*LANHARE*' -or $$_.FriendlyName -like '*ISCSI COW*')})\r\n")
+    ps_b.push_str("  $$sleft=@(Get-IscsiSession|Where-Object{$$_.TargetNodeAddress -eq $$iqn})\r\n")
+    ps_b.push_str("  if($$left.Count -eq 0 -and $$sleft.Count -eq 0){$$gone=$$true; break}\r\n")
+    ps_b.push_str("  Start-Sleep -Milliseconds 250\r\n")
+    ps_b.push_str("}\r\n")
+    ps_b.push_str("if($$gone){\r\n")
+    ps_b.push_str("  Get-CimInstance Win32_Process|Where-Object{$$_.CommandLine -like '*--iscsi-proxy*'}|ForEach-Object{Stop-Process -Id $$_.ProcessId -Force}\r\n")
+    ps_b.push_str("}\r\n")
+    let ps = ps_b.to_str() catch { _ => "" }
+    let ps_out = Vec.filled<u8>(64, 0)
+    let _ = bshare.platform.WinNative.run_ps_hidden(std.bytes.of_str(ps), 1, mut ps_out.items.slice_mut(0, 64))
+}
+
 /// Background worker that handles client connect/disconnect requests off the UI thread
-/// AND maintains the persistent TCP 9000 heartbeat (PING/PONG, HOST_STOP, KICK, auto-reconnect).
+/// AND maintains the persistent TCP 9000 heartbeat (PING/PONG, HOST_STOP, KICK, auto-reconnect,
+/// and automatic drive removal if no reconnection succeeds within RECONNECT_GRACE_MS).
 pub fn client_supervisor_loop(
     move rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
 ) needs { bshare.platform.WinNative } {
@@ -604,6 +700,8 @@ pub fn client_supervisor_loop(
     let last_ping_sent_ms: u64 = 0
     let waiting_pong = false
     let next_reconn_ms: u64 = 0
+    let lost_since_ms: u64 = 0
+    let lost_prefix = "Connection lost — reconnecting"
     let allow_reconn = true
     let last_drv_check_ms: u64 = 0
 
@@ -636,16 +734,14 @@ pub fn client_supervisor_loop(
             }
         }
         if (stopping) {
-            if (ctrl_sock != 0) {
-                let _ = bshare.win.send_line(ctrl_sock, "BYE")
-                let _ = bshare.platform.WinNative.tcp_shutdown(ctrl_sock)
-                let _ = bshare.platform.WinNative.tcp_close(ctrl_sock)
-                rt_mutex.with_mutex { rt => rt.cli_ctrl_sock = 0 }
+            if (connected || ctrl_sock != 0) {
+                disconnect_client(rt_mutex)
             }
             break
         }
         if (do_disc) {
             waiting_pong = false
+            lost_since_ms = 0
             allow_reconn = true
             last_ping_sent_ms = 0
             disconnect_client(rt_mutex)
@@ -657,6 +753,7 @@ pub fn client_supervisor_loop(
         }
         if (do_conn) {
             waiting_pong = false
+            lost_since_ms = 0
             allow_reconn = true
             match connect_client(target, pref_ltr, rt_mutex) {
                 .Ok(_) => {
@@ -694,14 +791,17 @@ pub fn client_supervisor_loop(
                     } else {
                         let _ = bshare.platform.WinNative.tcp_close(ctrl_sock)
                         waiting_pong = false
+                        if (lost_since_ms == 0) { lost_since_ms = now }
+                        lost_prefix = "Connection lost — reconnecting"
                         next_reconn_ms = now + 2000
                         allow_reconn = true
                         let log_s = bshare.win.local_hms()
+                        let rem_s = (RECONNECT_GRACE_MS + 999) / 1000
                         rt_mutex.with_mutex { rt =>
                             rt.cli_ctrl_sock = 0
                             rt.cli_link_status = "reconnecting"
-                            rt.cli_disconnect_reason = "Control link lost — reconnecting..."
-                            rt.push_log(log_s, "INFO", "Connection hiccup — reconnecting (drive stays mounted).")
+                            rt.cli_disconnect_reason = "${lost_prefix} (removing drive in ${rem_s}s)..."
+                            rt.push_log(log_s, "INFO", "Connection hiccup — reconnecting (drive removed after ${rem_s}s if offline).")
                         }
                         continue
                     }
@@ -716,6 +816,7 @@ pub fn client_supervisor_loop(
                                 let t_now = bshare.win.now_ms()
                                 let rtt = if (t_now >= last_ping_sent_ms) { t_now - last_ping_sent_ms } else { 0 }
                                 waiting_pong = false
+                                lost_since_ms = 0
                                 let hms = bshare.win.local_hms()
                                 rt_mutex.with_mutex { rt =>
                                     rt.rtt_ms = rtt
@@ -729,25 +830,34 @@ pub fn client_supervisor_loop(
                                 let _ = bshare.platform.WinNative.tcp_close(ctrl_sock)
                                 waiting_pong = false
                                 allow_reconn = true
-                                next_reconn_ms = bshare.win.now_ms() + 5000
+                                let t_now = bshare.win.now_ms()
+                                lost_since_ms = t_now
+                                lost_prefix = "Host stopped sharing"
+                                next_reconn_ms = t_now + 4000
                                 let log_s = bshare.win.local_hms()
+                                let rem_s = (RECONNECT_GRACE_MS + 999) / 1000
                                 rt_mutex.with_mutex { rt =>
                                     rt.cli_ctrl_sock = 0
                                     rt.cli_link_status = "offline"
-                                    rt.cli_disconnect_reason = "Host stopped sharing"
-                                    rt.push_log(log_s, "INFO", "Host stopped sharing (drive kept mounted until you disconnect).")
+                                    rt.cli_disconnect_reason = "${lost_prefix} — removing drive in ${rem_s}s..."
+                                    rt.push_log(log_s, "INFO", "Host stopped sharing — removing drive in ${rem_s}s if not back online.")
                                 }
                             }
                             .Kick => {
                                 let _ = bshare.platform.WinNative.tcp_close(ctrl_sock)
                                 waiting_pong = false
+                                lost_since_ms = 0
                                 allow_reconn = false
                                 let log_s = bshare.win.local_hms()
                                 rt_mutex.with_mutex { rt =>
                                     rt.cli_ctrl_sock = 0
                                     rt.cli_link_status = "offline"
                                     rt.cli_disconnect_reason = "Removed by host"
-                                    rt.push_log(log_s, "ERR", "Removed by host.")
+                                    rt.push_log(log_s, "ERR", "Removed by host — disconnecting and removing drive.")
+                                }
+                                disconnect_client(rt_mutex)
+                                rt_mutex.with_mutex { rt =>
+                                    rt.cli_disconnect_reason = "Removed by host"
                                 }
                             }
                             _ => {}
@@ -757,13 +867,17 @@ pub fn client_supervisor_loop(
                         let _ = bshare.platform.WinNative.tcp_close(ctrl_sock)
                         waiting_pong = false
                         allow_reconn = true
-                        next_reconn_ms = bshare.win.now_ms() + 2000
+                        let t_now = bshare.win.now_ms()
+                        lost_since_ms = t_now
+                        lost_prefix = "Connection lost — reconnecting"
+                        next_reconn_ms = t_now + 2000
                         let log_s = bshare.win.local_hms()
+                        let rem_s = (RECONNECT_GRACE_MS + 999) / 1000
                         rt_mutex.with_mutex { rt =>
                             rt.cli_ctrl_sock = 0
                             rt.cli_link_status = "reconnecting"
-                            rt.cli_disconnect_reason = "Connection lost — reconnecting..."
-                            rt.push_log(log_s, "INFO", "Control link dropped — reconnecting (drive stays mounted).")
+                            rt.cli_disconnect_reason = "${lost_prefix} (removing drive in ${rem_s}s)..."
+                            rt.push_log(log_s, "INFO", "Control link dropped — reconnecting (removing drive in ${rem_s}s if offline).")
                         }
                     }
                     .Timeout => {
@@ -771,18 +885,44 @@ pub fn client_supervisor_loop(
                             let _ = bshare.platform.WinNative.tcp_close(ctrl_sock)
                             waiting_pong = false
                             allow_reconn = true
-                            next_reconn_ms = bshare.win.now_ms() + 2000
+                            let t_now = bshare.win.now_ms()
+                            lost_since_ms = t_now
+                            lost_prefix = "Host heartbeat timed out — reconnecting"
+                            next_reconn_ms = t_now + 2000
                             let log_s = bshare.win.local_hms()
+                            let rem_s = (RECONNECT_GRACE_MS + 999) / 1000
                             rt_mutex.with_mutex { rt =>
                                 rt.cli_ctrl_sock = 0
                                 rt.cli_link_status = "reconnecting"
-                                rt.cli_disconnect_reason = "Host heartbeat timed out — reconnecting..."
-                                rt.push_log(log_s, "INFO", "Host heartbeat timed out — reconnecting...")
+                                rt.cli_disconnect_reason = "${lost_prefix} (removing drive in ${rem_s}s)..."
+                                rt.push_log(log_s, "INFO", "Host heartbeat timed out — reconnecting (removing drive in ${rem_s}s if offline).")
                             }
                         }
                     }
                 }
             } else {
+                if (lost_since_ms != 0) {
+                    let elapsed = now - lost_since_ms
+                    if (elapsed >= RECONNECT_GRACE_MS) {
+                        let log_s = bshare.win.local_hms()
+                        rt_mutex.with_mutex { rt =>
+                            rt.push_log(log_s, "INFO", "No reconnection after ${RECONNECT_GRACE_MS / 1000}s — disconnecting and removing drive.")
+                        }
+                        waiting_pong = false
+                        lost_since_ms = 0
+                        allow_reconn = true
+                        last_ping_sent_ms = 0
+                        disconnect_client(rt_mutex)
+                        rt_mutex.with_mutex { rt =>
+                            rt.cli_disconnect_reason = "Disconnected — host did not reconnect"
+                        }
+                        continue
+                    }
+                    let rem_s = (RECONNECT_GRACE_MS - elapsed + 999) / 1000
+                    rt_mutex.with_mutex { rt =>
+                        rt.cli_disconnect_reason = "${lost_prefix} — removing drive in ${rem_s}s..."
+                    }
+                }
                 if (allow_reconn && now >= next_reconn_ms && !host_ip.is_empty()) {
                     let t0 = bshare.win.now_ms()
                     let ns = bshare.platform.WinNative.tcp_connect(std.bytes.of_str(host_ip), bshare.protocol.CONTROL_PORT, 1500)
@@ -796,6 +936,7 @@ pub fn client_supervisor_loop(
                                         let rtt = bshare.win.now_ms() - t0
                                         let hms = bshare.win.local_hms()
                                         waiting_pong = false
+                                        lost_since_ms = 0
                                         last_ping_sent_ms = bshare.win.now_ms()
                                         rt_mutex.with_mutex { rt =>
                                             rt.cli_ctrl_sock = ns
@@ -815,7 +956,7 @@ pub fn client_supervisor_loop(
                         }
                         let _ = bshare.platform.WinNative.tcp_close(ns)
                     }
-                    next_reconn_ms = bshare.win.now_ms() + 3000
+                    next_reconn_ms = bshare.win.now_ms() + 2500
                 }
                 bshare.platform.WinNative.sleep_ms(150)
             }
@@ -884,6 +1025,8 @@ pub fn connect_client_mode(
     let local_host = !force_remote_iscsi && is_local_ip(host_ip)
 
     let data_dir = bshare.win.get_writable_data_dir()
+    // Sweep any leftover LanHare subst drives from previous crashed/unclean sessions first
+    cleanup_stale_client_substs(letter)
     let backing_root = ""
     let daemon_pid: u32 = 0
     let stop_ev = ""
@@ -987,10 +1130,17 @@ pub fn connect_client_mode(
         ps_b.push_str("$$cand='Z','Y','X','W','V','U','T','S','R','Q','P'|Where-Object{$$_ -ne $$avoid -and ($$used -notcontains $$_)}|Select-Object -First 1\r\n")
         ps_b.push_str("$$mounted=''\r\n")
         ps_b.push_str("foreach($$pt in $$parts){\r\n")
-        ps_b.push_str("  $$ex=@($$pt.AccessPaths|Where-Object{$$_ -and $$_ -notlike '\\\\?\\*'})\r\n")
-        ps_b.push_str("  if($$ex.Count -gt 0){$$mounted=$$ex[0]; break}\r\n")
         ps_b.push_str("  Add-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AccessPath $$bdir\r\n")
         ps_b.push_str("  $$after=@((Get-Partition -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber).AccessPaths|Where-Object{$$_ -and $$_ -notlike '\\\\?\\*'})\r\n")
+        ps_b.push_str("  $$has_bdir=$$after|Where-Object{$$_.TrimEnd('\\') -ieq $$bdir.TrimEnd('\\')}\r\n")
+        ps_b.push_str("  if($$has_bdir){\r\n")
+        ps_b.push_str("    foreach($$lp in $$after){\r\n")
+        ps_b.push_str("      if($$lp.Length -le 3 -and $$lp.Length -ge 2 -and $$lp[1] -eq ':'){\r\n")
+        ps_b.push_str("        Remove-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AccessPath $$lp\r\n")
+        ps_b.push_str("      }\r\n")
+        ps_b.push_str("    }\r\n")
+        ps_b.push_str("    $$mounted=($$bdir.TrimEnd('\\') + '\\'); break\r\n")
+        ps_b.push_str("  }\r\n")
         ps_b.push_str("  if($$after.Count -gt 0){$$mounted=$$after[0]; break}\r\n")
         ps_b.push_str("  if($$cand){Add-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AccessPath \"$${cand}:\\\"}\r\n")
         ps_b.push_str("  else{Add-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AssignDriveLetter}\r\n")
@@ -1011,9 +1161,11 @@ pub fn connect_client_mode(
                 bshare.win.hide_drive_letter(backing_root)
             }
         } else {
+            cleanup_iscsi_targets()
             if (!stop_ev.is_empty()) {
                 let _ = bshare.platform.WinNative.open_and_signal_event(std.bytes.of_str(stop_ev))
             }
+            bshare.win.unhide_lanhare_drives()
             let detail = if (res_txt.starts_with("ERR=")) {
                 res_txt[4..res_txt.len()].clone().trim()
             } else if (ps_rc != 0) {
@@ -1039,13 +1191,18 @@ pub fn connect_client_mode(
     }
     if (map_rc != 0) {
         bshare.library.cleanup_client_junctions(host_ip, view.library_subpath)
+        if (!local_host && nbd_active) {
+            cleanup_iscsi_targets()
+        }
         if (!stop_ev.is_empty()) {
             let _ = bshare.platform.WinNative.open_and_signal_event(std.bytes.of_str(stop_ev))
         }
+        bshare.win.unhide_lanhare_drives()
         let _ = bshare.win.send_line(sock, "BYE")
         let _ = bshare.platform.WinNative.tcp_close(sock)
         return .Err("Windows could not map drive ${chosen_letter}\\ (code ${map_rc}).")
     }
+    record_mapped_letter(chosen_letter)
     let _ = bshare.platform.WinNative.notify_drive_change(1, std.bytes.of_str("${chosen_letter}\\"))
     let _ = bshare.win.reg_set(bshare.protocol.REG_KEY_BSHARE, "LastHostIp", host_ip)
 
@@ -1144,35 +1301,22 @@ pub fn disconnect_client(rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>
         let _ = bshare.platform.WinNative.tcp_close(ctrl_sock)
     }
 
-    if (!letter.is_empty()) {
-        let _ = bshare.platform.WinNative.unmap_subst_drive(std.bytes.of_str(letter))
-        let _ = bshare.platform.WinNative.notify_drive_change(0, std.bytes.of_str("${letter}\\"))
-    }
+    cleanup_stale_client_substs(letter)
     if (!host_ip.is_empty()) {
         bshare.library.cleanup_client_junctions(host_ip, subpath)
     }
-    if (!stop_ev.is_empty() || pid != 0 || (!is_local && has_nbd)) {
-        let bdir = bshare.win.join_win(bshare.win.join_win(bshare.win.get_writable_data_dir(), "clients"), "_backing")
-        let bdir_esc = ps_escape_single(bdir)
-        let ps_b = std.bytes.Bytes.new()
-        ps_b.push_str("$$ErrorActionPreference='SilentlyContinue'\r\n")
-        ps_b.push_str("$$iqn='${bshare.protocol.ISCSI_TARGET_IQN}'\r\n")
-        ps_b.push_str("$$bdir='${bdir_esc}'\r\n")
-        ps_b.push_str("$$d=Get-Disk|Where-Object{$$_.BusType -eq 'iSCSI' -and ($$_.Model -like '*LANHARE*' -or $$_.FriendlyName -like '*LANHARE*' -or $$_.FriendlyName -like '*ISCSI COW*')}|Select-Object -First 1\r\n")
-        ps_b.push_str("if($$d){foreach($$pt in (Get-Partition -DiskNumber $$d.Number)){Remove-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AccessPath $$bdir}}\r\n")
-        ps_b.push_str("Get-IscsiSession|Where-Object{$$_.TargetNodeAddress -eq $$iqn}|Disconnect-IscsiTarget -Confirm:$$false\r\n")
-        ps_b.push_str("Remove-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260 -Confirm:$$false\r\n")
-        let ps = ps_b.to_str() catch { _ => "" }
-        let ps_out = Vec.filled<u8>(64, 0)
-        let _ = bshare.platform.WinNative.run_ps_hidden(std.bytes.of_str(ps), 1, mut ps_out.items.slice_mut(0, 64))
+    let need_iscsi_clean = !stop_ev.is_empty() || pid != 0 || (!is_local && has_nbd) ||
+        bshare.platform.WinNative.local_port_listening(bshare.protocol.ISCSI_PORT) != 0
+    if (need_iscsi_clean) {
+        cleanup_iscsi_targets()
     }
-    bshare.win.unhide_lanhare_drives()
     if (!stop_ev.is_empty()) {
         let _ = bshare.platform.WinNative.open_and_signal_event(std.bytes.of_str(stop_ev))
     }
     if (pid != 0) {
         let _ = bshare.platform.WinNative.wait_pid(pid, 3500)
     }
+    bshare.win.unhide_lanhare_drives()
 
     let now_s = bshare.win.local_hms()
     rt_mutex.with_mutex { rt =>

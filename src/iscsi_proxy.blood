@@ -442,6 +442,7 @@ struct ConnCtx {
     listen_port: u16
     stat_sn: u32 = 0
     exp_cmd_sn: u32 = 0
+    init_max_recv_dsl: u32 = 8192
     max_burst_len: u32 = 262_144
     next_ttt: u32 = 1
     full_feature: bool = false
@@ -497,7 +498,7 @@ priv fn ConnCtx.send_check_cond(mut c: ConnCtx, itt: u32, edtl: u32, skey: u8, a
 
 priv fn ConnCtx.send_data_in_and_good(mut c: ConnCtx, itt: u32, edtl: u32, data: [u8]) -> bool needs { bshare.platform.WinNative } {
     let send_len = if (edtl > 0) { std.num.min(edtl.to_u64(), data.len()) } else { data.len() }
-    let max_seg: u64 = 262_144
+    let max_seg: u64 = std.num.clamp(c.init_max_recv_dsl.to_u64(), 512, 262_144)
     let off: u64 = 0
     let data_sn: u32 = 0
     while (off < send_len) {
@@ -582,6 +583,10 @@ priv fn serve_iscsi_conn(
                 } else if (kv.key == "DataDigest") {
                     bshare.iscsi.append_kv(mut resp, "DataDigest", "None")
                 } else if (kv.key == "MaxRecvDataSegmentLength") {
+                    let v = std.num.parse_u64(kv.val) catch { _ => 8192 }
+                    if (v >= 512) {
+                        c.init_max_recv_dsl = std.num.min(v, 16_777_216).to_u32()
+                    }
                     bshare.iscsi.append_kv(mut resp, "MaxRecvDataSegmentLength", "262144")
                 } else if (kv.key == "DefaultTime2Wait") {
                     bshare.iscsi.append_kv(mut resp, "DefaultTime2Wait", "2")
@@ -614,6 +619,10 @@ priv fn serve_iscsi_conn(
                     bshare.iscsi.append_kv(mut resp, "IFMarker", "No")
                 } else if (kv.key == "OFMarker") {
                     bshare.iscsi.append_kv(mut resp, "OFMarker", "No")
+                } else if (kv.key == "IFMarkInt") {
+                    bshare.iscsi.append_kv(mut resp, "IFMarkInt", "Irrelevant")
+                } else if (kv.key == "OFMarkInt") {
+                    bshare.iscsi.append_kv(mut resp, "OFMarkInt", "Irrelevant")
                 }
             }
             if (scls == 0 && !c.tpgt_sent && !c.is_discovery) {
@@ -651,6 +660,7 @@ priv fn serve_iscsi_conn(
             let rbhs = Vec.filled<u8>(48, 0)
             rbhs[0] = bshare.iscsi.OP_NOP_IN
             rbhs[1] = 0x80
+            for i in 8..16 { rbhs[i] = pdu.bhs[i] }
             let rs = rbhs.items.slice_mut(0, 48)
             bshare.iscsi.wr_be32(mut rs, 16, itt)
             bshare.iscsi.wr_be32(mut rs, 20, 0xFFFF_FFFF)

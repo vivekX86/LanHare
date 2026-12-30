@@ -13,7 +13,7 @@ pub struct CowState {
     pub cow_map: Map<u64, u64> = Map.new()
     pub cache_order: Vec<u64> = []
     pub cache_data: Map<u64, Vec<u8>> = Map.new()
-    pub max_cache_chunks: u64 = 1024 // 64 MB RAM cache (1024 * 64 KB chunks)
+    pub max_cache_chunks: u64 = 2048 // 128 MB RAM cache (2048 * 64 KB chunks)
     pub read_bytes_total: u64 = 0
     pub write_bytes_total: u64 = 0
     pub cache_hits: u64 = 0
@@ -236,11 +236,12 @@ pub fn CowState.reset_cow_and_cache(mut st: CowState) needs { bshare.platform.Wi
     let _ = bshare.platform.WinNative.file_truncate(st.h_cow_index, 0)
 }
 
-priv fn CowState.fetch_chunk(mut st: CowState, chunk_idx: u64) -> Option<Vec<u8>> needs { bshare.platform.WinNative } {
+priv fn CowState.fetch_range(mut st: CowState, start_chunk: u64, chunk_count: u64) -> Option<Vec<u8>> needs { bshare.platform.WinNative } {
     let chunk_bytes: u64 = bshare.iscsi.CACHE_CHUNK_SECTORS * 512
-    let byte_off = chunk_idx * chunk_bytes
+    let byte_off = start_chunk * chunk_bytes
     if (byte_off >= st.disk_bytes) { return .None }
-    let read_len = std.num.min(chunk_bytes, st.disk_bytes - byte_off)
+    let want_bytes = chunk_count * chunk_bytes
+    let read_len = std.num.min(want_bytes, st.disk_bytes - byte_off)
     let buf = Vec.filled<u8>(read_len, 0)
 
     if (is_http_target(st.host_ip)) {
@@ -279,7 +280,7 @@ priv fn CowState.fetch_chunk(mut st: CowState, chunk_idx: u64) -> Option<Vec<u8>
             continue
         }
         let rpl = Vec.filled<u8>(16, 0)
-        if (!bshare.win.recv_exact(st.nbd_sock, mut rpl.items.slice_mut(0, 16), 8000)) {
+        if (!bshare.win.recv_exact(st.nbd_sock, mut rpl.items.slice_mut(0, 16), 12_000)) {
             let _ = bshare.platform.WinNative.tcp_close(st.nbd_sock)
             st.nbd_sock = 0
             st.healthy = false
@@ -293,7 +294,7 @@ priv fn CowState.fetch_chunk(mut st: CowState, chunk_idx: u64) -> Option<Vec<u8>
             st.healthy = false
             continue
         }
-        if (!bshare.win.recv_exact(st.nbd_sock, mut buf.items.slice_mut(0, read_len), 15_000)) {
+        if (!bshare.win.recv_exact(st.nbd_sock, mut buf.items.slice_mut(0, read_len), 20_000)) {
             let _ = bshare.platform.WinNative.tcp_close(st.nbd_sock)
             st.nbd_sock = 0
             st.healthy = false
@@ -306,38 +307,64 @@ priv fn CowState.fetch_chunk(mut st: CowState, chunk_idx: u64) -> Option<Vec<u8>
     .None
 }
 
+priv fn CowState.cache_put(mut st: CowState, chunk_idx: u64, move data: Vec<u8>) {
+    if (st.cache_data.len() >= st.max_cache_chunks && !st.cache_order.is_empty()) {
+        // Batch-evict oldest 128 chunks to keep eviction amortized O(1)
+        let drop_n = std.num.min(128, st.cache_order.len())
+        for j in 0..drop_n {
+            let _ = st.cache_data.remove(st.cache_order[j])
+        }
+        let rest: Vec<u64> = []
+        for j in drop_n..st.cache_order.len() {
+            rest.push(st.cache_order[j])
+        }
+        st.cache_order = move rest
+    }
+    st.cache_order.push(chunk_idx)
+    st.cache_data.insert(chunk_idx, move data)
+}
+
 pub fn CowState.read_sectors(mut st: CowState, start_lba: u64, count: u32) -> Option<Vec<u8>> needs { bshare.platform.WinNative } {
     let total_bytes = count.to_u64() * 512
     let out = Vec.filled<u8>(total_bytes, 0)
     if (count == 0) { return .Some(move out) }
 
     let chunk_secs = bshare.iscsi.CACHE_CHUNK_SECTORS
+    let chunk_bytes: u64 = chunk_secs * 512
     let c0 = start_lba / chunk_secs
     let c1 = (start_lba + count.to_u64() - 1) / chunk_secs
 
-    for c in c0..=c1 {
-        let have_chunk = st.cache_data.contains(c)
-        if (have_chunk) {
-            st.cache_hits += 1
-        } else {
-            st.cache_misses += 1
-            let .Some(fetched) = st.fetch_chunk(c) else { return .None }
-            if (st.cache_data.len() >= st.max_cache_chunks && !st.cache_order.is_empty()) {
-                let evict = st.cache_order[0]
-                let rest: Vec<u64> = []
-                for j in 1..st.cache_order.len() { rest.push(st.cache_order[j]) }
-                st.cache_order = move rest
-                let _ = st.cache_data.remove(evict)
+    // Coalesce contiguous missing chunks into batches of up to 8 (512 KB) for fewer NBD round-trips
+    let c = c0
+    while (c <= c1) {
+        if (!st.cache_data.contains(c)) {
+            let batch_end = c
+            while (batch_end + 1 <= c1 && (batch_end - c + 1) < 8 && !st.cache_data.contains(batch_end + 1)) {
+                batch_end += 1
             }
-            st.cache_order.push(c)
-            st.cache_data.insert(c, move fetched)
+            let batch_cnt = batch_end - c + 1
+            st.cache_misses += batch_cnt
+            let .Some(fetched) = st.fetch_range(c, batch_cnt) else { return .None }
+            for k in 0..batch_cnt {
+                let soff = k * chunk_bytes
+                if (soff >= fetched.len()) { break }
+                let slen = std.num.min(chunk_bytes, fetched.len() - soff)
+                let slot = fetched.slice(soff, soff + slen)
+                st.cache_put(c + k, move slot)
+            }
+            c = batch_end + 1
+        } else {
+            st.cache_hits += 1
+            c += 1
         }
+    }
 
-        let chunk_lba_start = c * chunk_secs
+    for ci in c0..=c1 {
+        let chunk_lba_start = ci * chunk_secs
         let chunk_lba_end = chunk_lba_start + chunk_secs
         let ov_start = std.num.max(start_lba, chunk_lba_start)
         let ov_end = std.num.min(start_lba + count.to_u64(), chunk_lba_end)
-        if (st.cache_data.get_view(c) is .Some(cv)) {
+        if (st.cache_data.get_view(ci) is .Some(cv)) {
             let dst_off = (ov_start - start_lba) * 512
             let src_off = (ov_start - chunk_lba_start) * 512
             let copy_n = (ov_end - ov_start) * 512
@@ -845,6 +872,13 @@ priv fn serve_iscsi_conn(
             }
         } else if (scsi_op == 0x0A || scsi_op == 0x2A || scsi_op == 0x8A) { // WRITE (6/10/16) -> Local CoW only!
             let .Some(rng) = bshare.iscsi.decode_rw_cdb(cdb) else { break }
+            let dsz: u64 = 0
+            st_mutex.with_mutex { st => dsz = st.disk_bytes }
+            let total_blocks = dsz / 512
+            if (rng.lba + rng.count.to_u64() > total_blocks) {
+                if (!c.send_check_cond(itt, edtl, 0x05, 0x21, 0x00)) { break }
+                continue
+            }
             let total_bytes = rng.count.to_u64() * 512
             let wbuf = Vec.filled<u8>(total_bytes, 0)
             let got: u64 = 0
@@ -886,6 +920,22 @@ priv fn serve_iscsi_conn(
                         for i in 0..dlen { wbuf[d_off + i] = dpdu.data[i] }
                         burst_got += dlen
                         got = std.num.max(got, d_off + dlen)
+                    } else if (dop == bshare.iscsi.OP_NOP_OUT) {
+                        let nitt = bshare.iscsi.rd_be32(dpdu.bhs, 16)
+                        if (nitt != 0xFFFF_FFFF) {
+                            let nbhs = Vec.filled<u8>(48, 0)
+                            nbhs[0] = bshare.iscsi.OP_NOP_IN
+                            nbhs[1] = 0x80
+                            for i in 8..16 { nbhs[i] = dpdu.bhs[i] }
+                            let nrs = nbhs.items.slice_mut(0, 48)
+                            bshare.iscsi.wr_be32(mut nrs, 16, nitt)
+                            bshare.iscsi.wr_be32(mut nrs, 20, 0xFFFF_FFFF)
+                            bshare.iscsi.wr_be32(mut nrs, 24, c.stat_sn)
+                            c.stat_sn += 1
+                            bshare.iscsi.wr_be32(mut nrs, 28, c.exp_cmd_sn)
+                            bshare.iscsi.wr_be32(mut nrs, 32, c.exp_cmd_sn + 64)
+                            if (!send_pdu(sock, nbhs, dpdu.data)) { ok_w = false; break }
+                        }
                     }
                 }
             }

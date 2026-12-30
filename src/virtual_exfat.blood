@@ -506,8 +506,20 @@ pub fn VirtualExFat.read_at(v: VirtualExFat, vol_offset: u64, mut dst: [u8]) -> 
         let step = std.num.min(rem, avail_in_cluster)
 
         if (cluster >= v.bitmap_first_cluster && cluster < v.bitmap_first_cluster + v.bitmap_cluster_count) {
-            // Read-only volume: all clusters marked allocated (0xFF)
-            for i in 0..step { dst[pos + i] = 0xFF }
+            // Read-only volume: mark only valid clusters [0..cluster_count) as allocated
+            let boff = (cluster - v.bitmap_first_cluster).to_u64() * cs + off_in_cluster
+            let full_ff = v.cluster_count.to_u64() / 8
+            let rem_bits = v.cluster_count % 8
+            for i in 0..step {
+                let bi = boff + i
+                if (bi < full_ff) {
+                    dst[pos + i] = 0xFF
+                } else if (bi == full_ff && rem_bits > 0) {
+                    dst[pos + i] = ((1 << rem_bits) - 1).to_u8()
+                } else {
+                    dst[pos + i] = 0x00
+                }
+            }
             pos += step
             continue
         }
@@ -553,10 +565,11 @@ pub fn VirtualExFat.read_at(v: VirtualExFat, vol_offset: u64, mut dst: [u8]) -> 
                     for i in 0..read_n { dst[pos + i] = 0 }
                 } else {
                     let valid_n = std.num.min(read_n, fe.file_size - foff)
-                    let fh = bshare.platform.WinNative.open_file_ro(std.bytes.of_str(fe.full_path))
-                    if (fh == 0) { return false }
-                    let got = bshare.platform.WinNative.file_read_at(fh, foff, mut dst[pos..(pos + valid_n)])
-                    let _ = bshare.platform.WinNative.file_close(fh)
+                    let got = bshare.platform.WinNative.read_path_at(
+                        std.bytes.of_str(fe.full_path),
+                        foff,
+                        mut dst[pos..(pos + valid_n)],
+                    )
                     if (got < 0) { return false }
                     let gu = got.to_u64()
                     for i in gu..read_n { dst[pos + i] = 0 }

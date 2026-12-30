@@ -294,13 +294,21 @@ pub struct DirItem {
 }
 
 pub fn list_dir(path: str) -> Vec<DirItem> needs { bshare.platform.WinNative } {
-    let buf = Vec.filled<u8>(262_144, 0)
-    let n = bshare.platform.WinNative.list_dir_json(std.bytes.of_str(path), mut buf.items.slice_mut(0, 262_144))
+    let raw_path = std.bytes.of_str(path)
+    let cap: u64 = 262_144
+    let buf: Vec<u8> = []
+    let n: i32 = -1
+    for _try in 0..4 {
+        buf = Vec.filled<u8>(cap, 0)
+        n = bshare.platform.WinNative.list_dir_json(raw_path, mut buf.items.slice_mut(0, cap))
+        if (n >= 0) { break }
+        cap *= 4
+    }
     let json = read_str_from_buf(buf, n)
     let out: Vec<DirItem> = []
     if (json.is_empty()) { return move out }
     let cur = std.json.Cursor.new(std.bytes.of_str(json))
-    for _i in 0..4096 {
+    for _i in 0..65_536 {
         let item_opt = try { cur.next_elem()? } catch { _ => break }
         let .Some(item) = item_opt else { break }
         let name = try { item.field("name")?.as_str()? } catch { _ => "" }

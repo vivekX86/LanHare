@@ -59,6 +59,7 @@ int32_t  bsw_set_hidden(const uint8_t *path, size_t len);
 uint64_t bsw_open_raw_vhd_volume(const uint8_t *drive_letter, size_t letter_len, uint64_t *size_out, size_t size_len, int32_t *err_out, size_t err_len);
 uint64_t bsw_open_file_rw(const uint8_t *path, size_t path_len, int32_t create_mode);
 uint64_t bsw_open_file_ro(const uint8_t *path, size_t path_len);
+int32_t  bsw_read_path_at(const uint8_t *path, size_t path_len, uint64_t offset, uint8_t *buf, size_t len);
 int32_t  bsw_file_read_at(uint64_t handle, uint64_t offset, uint8_t *buf, size_t len);
 int32_t  bsw_file_write_at(uint64_t handle, uint64_t offset, const uint8_t *data, size_t len);
 uint64_t bsw_file_size(uint64_t handle);

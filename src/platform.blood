@@ -44,6 +44,7 @@ shareable extern service WinNative {
     fn open_raw_vhd_volume(drive_letter: [u8], mut size_out: [u64], mut err_out: [i32]) -> u64 = "bsw_open_raw_vhd_volume"
     fn open_file_rw(path: [u8], create_mode: i32) -> u64 = "bsw_open_file_rw"
     fn open_file_ro(path: [u8]) -> u64 = "bsw_open_file_ro"
+    fn read_path_at(path: [u8], offset: u64, mut buf: [u8]) -> i32 = "bsw_read_path_at"
     fn file_read_at(handle: u64, offset: u64, mut buf: [u8]) -> i32 = "bsw_file_read_at"
     fn file_write_at(handle: u64, offset: u64, data: [u8]) -> i32 = "bsw_file_write_at"
     fn file_size(handle: u64) -> u64 = "bsw_file_size"

@@ -1261,6 +1261,182 @@ int32_t bsw_file_read_at(uint64_t handle, uint64_t offset, uint8_t *buf, size_t 
     return ok ? (int32_t)got : -1;
 }
 
+#define BSW_RO_CACHE_CAP 32
+
+typedef struct {
+    wchar_t *path;
+    HANDLE   hFile;
+    LONG     refcnt;
+    int      evicted;
+    uint64_t last_used;
+} BswRoSlot;
+
+static SRWLOCK    g_ro_lock = SRWLOCK_INIT;
+static BswRoSlot *g_ro_slots[BSW_RO_CACHE_CAP];
+static uint64_t   g_ro_tick = 0;
+
+static BswRoSlot *ro_cache_acquire(const wchar_t *wlong) {
+    AcquireSRWLockExclusive(&g_ro_lock);
+    uint64_t tick = ++g_ro_tick;
+    int free_idx = -1;
+    int lru_idx = -1;
+    uint64_t lru_tick = (uint64_t)-1;
+    for (int i = 0; i < BSW_RO_CACHE_CAP; ++i) {
+        BswRoSlot *s = g_ro_slots[i];
+        if (!s) {
+            if (free_idx < 0) free_idx = i;
+            continue;
+        }
+        if (s->hFile != INVALID_HANDLE_VALUE && _wcsicmp(s->path, wlong) == 0) {
+            s->last_used = tick;
+            s->refcnt++;
+            ReleaseSRWLockExclusive(&g_ro_lock);
+            return s;
+        }
+        if (s->refcnt == 0 && s->last_used < lru_tick) {
+            lru_tick = s->last_used;
+            lru_idx = i;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_ro_lock);
+
+    HANDLE h = CreateFileW(wlong, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING,
+                           FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+
+    size_t plen = wcslen(wlong);
+    BswRoSlot *ns = (BswRoSlot *)calloc(1, sizeof(BswRoSlot));
+    wchar_t *pcopy = (wchar_t *)malloc((plen + 1) * sizeof(wchar_t));
+    if (!ns || !pcopy) {
+        free(ns);
+        free(pcopy);
+        CloseHandle(h);
+        return NULL;
+    }
+    memcpy(pcopy, wlong, (plen + 1) * sizeof(wchar_t));
+    ns->path = pcopy;
+    ns->hFile = h;
+    ns->refcnt = 1;
+    ns->evicted = 0;
+
+    BswRoSlot *to_free = NULL;
+    AcquireSRWLockExclusive(&g_ro_lock);
+    ns->last_used = ++g_ro_tick;
+    int slot_idx = -1;
+    lru_idx = -1;
+    lru_tick = (uint64_t)-1;
+    for (int i = 0; i < BSW_RO_CACHE_CAP; ++i) {
+        BswRoSlot *s = g_ro_slots[i];
+        if (!s) {
+            slot_idx = i;
+            break;
+        }
+        if (s->refcnt == 0 && s->last_used < lru_tick) {
+            lru_tick = s->last_used;
+            lru_idx = i;
+        }
+    }
+    if (slot_idx < 0 && lru_idx >= 0) {
+        to_free = g_ro_slots[lru_idx];
+        to_free->evicted = 1;
+        slot_idx = lru_idx;
+    }
+    if (slot_idx >= 0) {
+        g_ro_slots[slot_idx] = ns;
+    } else {
+        ns->evicted = 1;
+    }
+    ReleaseSRWLockExclusive(&g_ro_lock);
+
+    if (to_free) {
+        CloseHandle(to_free->hFile);
+        free(to_free->path);
+        free(to_free);
+    }
+    return ns;
+}
+
+static void ro_cache_release(BswRoSlot *s) {
+    if (!s) return;
+    int destroy = 0;
+    AcquireSRWLockExclusive(&g_ro_lock);
+    s->refcnt--;
+    if (s->evicted && s->refcnt == 0) destroy = 1;
+    ReleaseSRWLockExclusive(&g_ro_lock);
+    if (destroy) {
+        CloseHandle(s->hFile);
+        free(s->path);
+        free(s);
+    }
+}
+
+int32_t bsw_read_path_at(const uint8_t *path, size_t path_len, uint64_t offset, uint8_t *buf, size_t len) {
+    if (!path || path_len == 0 || !buf) return -1;
+    if (len == 0) return 0;
+    wchar_t *wp = utf8_to_wide_alloc(path, path_len);
+    if (!wp) return -1;
+    wchar_t *wlong = make_long_path_alloc(wp);
+    free(wp);
+    if (!wlong) return -1;
+
+    BswRoSlot *slot = ro_cache_acquire(wlong);
+    free(wlong);
+    if (!slot) return -1;
+
+    HANDLE hEv = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!hEv) {
+        ro_cache_release(slot);
+        return -1;
+    }
+
+    size_t done = 0;
+    int ok_all = 1;
+    while (done < len) {
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        uint64_t cur = offset + (uint64_t)done;
+        ov.Offset = (DWORD)(cur & 0xFFFFFFFFULL);
+        ov.OffsetHigh = (DWORD)(cur >> 32);
+        ov.hEvent = hEv;
+        ResetEvent(hEv);
+
+        DWORD want = (len - done > 0x1000000U) ? 0x1000000U : (DWORD)(len - done);
+        DWORD got = 0;
+        BOOL ok = ReadFile(slot->hFile, buf + done, want, NULL, &ov);
+        DWORD err = GetLastError();
+        if (!ok) {
+            if (err == ERROR_IO_PENDING) {
+                ok = GetOverlappedResult(slot->hFile, &ov, &got, TRUE);
+                err = GetLastError();
+            }
+        } else {
+            ok = GetOverlappedResult(slot->hFile, &ov, &got, FALSE);
+            err = GetLastError();
+        }
+        if (!ok && err == ERROR_HANDLE_EOF) {
+            done += (size_t)got;
+            if (done < len) memset(buf + done, 0, len - done);
+            done = len;
+            break;
+        }
+        if (!ok) {
+            ok_all = 0;
+            break;
+        }
+        if (got == 0) {
+            if (done < len) memset(buf + done, 0, len - done);
+            done = len;
+            break;
+        }
+        done += (size_t)got;
+    }
+    CloseHandle(hEv);
+    ro_cache_release(slot);
+    return ok_all ? (int32_t)done : -1;
+}
+
 int32_t bsw_file_write_at(uint64_t handle, uint64_t offset, const uint8_t *data, size_t len) {
     if (handle == 0 || !data || len == 0) return -1;
     HANDLE h = (HANDLE)(uintptr_t)handle;

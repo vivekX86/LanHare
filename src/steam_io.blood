@@ -886,11 +886,18 @@ pub fn prepare_client_view_info(host_key: str, bundle_json: str, backing_root: s
 
     let clean_back = bshare.win.trim_trailing_sep(backing_root)
     let backing_common = if (!clean_back.is_empty()) {
-        let c1 = if (subpath.is_empty()) { "${clean_back}\\steamapps\\common" } else { "${clean_back}\\${subpath}\\steamapps\\common" }
+        let c1 = if (subpath.is_empty()) {
+            bshare.win.join_win(clean_back, "steamapps\\common")
+        } else {
+            bshare.win.join_win(bshare.win.join_win(clean_back, subpath), "steamapps\\common")
+        }
+        let c2 = bshare.win.join_win(clean_back, "SteamLibrary\\steamapps\\common")
+        let c3 = bshare.win.join_win(clean_back, "steamapps\\common")
+        let c4 = bshare.win.join_win(clean_back, "common")
         if (bshare.win.is_dir(c1)) { c1 }
-        else if (bshare.win.is_dir("${clean_back}\\SteamLibrary\\steamapps\\common")) { "${clean_back}\\SteamLibrary\\steamapps\\common" }
-        else if (bshare.win.is_dir("${clean_back}\\steamapps\\common")) { "${clean_back}\\steamapps\\common" }
-        else if (bshare.win.is_dir("${clean_back}\\common")) { "${clean_back}\\common" }
+        else if (bshare.win.is_dir(c2)) { c2 }
+        else if (bshare.win.is_dir(c3)) { c3 }
+        else if (bshare.win.is_dir(c4)) { c4 }
         else { "" }
     } else {
         ""

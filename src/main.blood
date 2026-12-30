@@ -123,6 +123,13 @@ pub struct AppState {
     pub cli_mount_letter: str = "G:"
     pub cli_mount_status: str = ""
     pub cli_link_status: str = "offline"
+    pub cli_disconnect_reason: str = ""
+    pub cli_last_pong_time: str = ""
+    pub cli_drive_ok: bool = false
+    pub cli_has_nbd: bool = false
+    pub cli_is_local: bool = false
+    pub cli_proxy_healthy: bool = false
+    pub cli_linked_count: u64 = 0
     pub discovered: Vec<bshare.discovery.DiscoveredPeer> = []
 
     // Games
@@ -1008,7 +1015,8 @@ priv fn draw_host(s: AppState, mut v: ui.View<Msg>) {
                         transition: tr_panel()
                     })
                     v.row("cl_${i}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0, style: ws }) { mut v =>
-                        v.text("cn_${i}", "${c.hostname}  •  ${c.ip}  •  Joined at ${c.connected_at}", bs)
+                        let ping_txt = if (c.last_seen.is_empty()) { "" } else { "  •  Last ping ${c.last_seen}" }
+                        v.text("cn_${i}", "${c.hostname}  •  ${c.ip}  •  ${c.status}  •  Joined ${c.connected_at}${ping_txt}", bs)
                         soft_danger_btn(mut v, "ck_${i}", "Remove", .KickClient { id: c.id.clone() })
                     }
                 }
@@ -1094,12 +1102,58 @@ priv fn draw_join(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
             if (s.cli_connected) {
-                v.row("c_ok_row", ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.col("c_ok_col", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                        v.text("cm", "Connected to ${s.cli_host_ip} as drive ${s.cli_mount_letter}\\", bs)
-                        v.text("cm_tip", "To show these games in Steam: Settings → Storage → Add Drive → ${s.cli_mount_letter}\\", ms)
+                let ws = well_style_s(mut v, sc)
+                let link_ok = s.cli_link_status == "online"
+                let stream_ok = s.cli_is_local || !s.cli_has_nbd || s.cli_proxy_healthy
+                let all_ok = link_ok && s.cli_drive_ok && stream_ok
+                v.col("c_health_box", ui.Box { gap: 8.0 * sc, style: ws }) { mut v =>
+                    v.row("c_ok_row", ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.col("c_ok_col", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text("cm", "Connected to ${s.cli_host_ip} as drive ${s.cli_mount_letter}\\", bs)
+                            let tip_txt = if (!s.cli_disconnect_reason.is_empty()) {
+                                s.cli_disconnect_reason.clone()
+                            } else {
+                                "To show these games in Steam: Settings → Storage → Add Drive → ${s.cli_mount_letter}\\"
+                            }
+                            v.text("cm_tip", tip_txt, ms)
+                        }
+                        v.row("c_ok_act", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            if (all_ok) { pill_ok(mut v, "c_all_p", "Healthy") }
+                            else if (s.cli_link_status == "reconnecting") { pill_warn(mut v, "c_all_p", "Reconnecting") }
+                            else { pill_warn(mut v, "c_all_p", "Check link") }
+                            secondary_btn(mut v, "btn_open_drv", "Open ${s.cli_mount_letter}\\", .OpenGameFolder { path: "${s.cli_mount_letter}\\" })
+                        }
                     }
-                    secondary_btn(mut v, "btn_open_drv", "Open ${s.cli_mount_letter}\\", .OpenGameFolder { path: "${s.cli_mount_letter}\\" })
+                    let ch_h = clamp_f32(62.0 * sc, 58.0, 76.0)
+                    v.row("c_health_grid", ui.Box { h: .Fixed { pt: ch_h }, gap: 8.0 * sc }) { mut v =>
+                        let cs2 = v.style(ui.Style {
+                            bg: .Some(c_surface())
+                            border: .Some(c_line())
+                            border_w: 1.0
+                            radius: 7.0 * sc
+                            pad: ui.Insets.xy(10.0 * sc, 8.0 * sc)
+                        })
+                        v.col("ch_link", ui.Box { h: .Fixed { pt: ch_h }, justify: .SpaceBetween, style: cs2 }) { mut v =>
+                            v.text("l", "CONTROL LINK", sl)
+                            let lt = if (link_ok) { "Live • ${s.telemetry.rtt_ms} ms" } else if (s.cli_link_status == "reconnecting") { "Reconnecting..." } else { "Offline" }
+                            v.text("v", lt, bs)
+                        }
+                        v.col("ch_stream", ui.Box { h: .Fixed { pt: ch_h }, justify: .SpaceBetween, style: cs2 }) { mut v =>
+                            v.text("l", "DATA STREAM", sl)
+                            let stxt = if (s.cli_is_local) { "Local direct" } else if (!s.cli_has_nbd) { "List only" } else if (s.cli_proxy_healthy) { "iSCSI CoW OK" } else { "Waiting..." }
+                            v.text("v", stxt, bs)
+                        }
+                        v.col("ch_drv", ui.Box { h: .Fixed { pt: ch_h }, justify: .SpaceBetween, style: cs2 }) { mut v =>
+                            v.text("l", "MOUNTED DRIVE", sl)
+                            let dt = if (s.cli_drive_ok) { "${s.cli_mount_letter}\\ Ready" } else { "${s.cli_mount_letter}\\ Missing" }
+                            v.text("v", dt, bs)
+                        }
+                        v.col("ch_hb", ui.Box { h: .Fixed { pt: ch_h }, justify: .SpaceBetween, style: cs2 }) { mut v =>
+                            v.text("l", "LAST HEARTBEAT", sl)
+                            let ht = if (s.cli_last_pong_time.is_empty()) { "Checking..." } else { "${s.cli_last_pong_time} (${s.cli_linked_count} linked)" }
+                            v.text("v", ht, bs)
+                        }
+                    }
                 }
             }
         }
@@ -1536,7 +1590,7 @@ priv fn on_msg(
     match msg {
         .Tick => {
             s.tick_count += 1
-            if (s.cli_connected && (s.tick_count % 2) == 0) {
+            if (s.cli_connected && !s.cli_is_local && (s.tick_count % 2) == 0) {
                 bshare.session.read_client_proxy_stats(rt_mutex)
             }
             let now = bshare.win.now_ms()
@@ -1558,6 +1612,13 @@ priv fn on_msg(
                 s.cli_mount_letter = rt.cli_mount_letter.clone()
                 s.cli_mount_status = rt.cli_mount_status.clone()
                 s.cli_link_status = rt.cli_link_status.clone()
+                s.cli_disconnect_reason = rt.cli_disconnect_reason.clone()
+                s.cli_last_pong_time = rt.cli_last_pong_time.clone()
+                s.cli_drive_ok = rt.cli_drive_ok
+                s.cli_has_nbd = rt.cli_has_nbd
+                s.cli_is_local = rt.cli_is_local
+                s.cli_proxy_healthy = rt.proxy_healthy
+                s.cli_linked_count = rt.cli_linked_count
                 if (rt.cli_games_dirty) {
                     rt.cli_games_dirty = false
                     cli_games_sync = true
@@ -1579,7 +1640,16 @@ priv fn on_msg(
                     s.telemetry.cache_misses = rt.cache_misses
                     s.telemetry.cow_bytes = rt.cow_bytes
                     s.telemetry.cow_dirty_sectors = rt.cow_sectors
-                    s.telemetry.health = if (rt.proxy_healthy || rt.cli_link_status == "online") { .Healthy } else { .Reconnecting }
+                    let stream_ok = rt.cli_is_local || !rt.cli_has_nbd || rt.proxy_healthy
+                    s.telemetry.health = if (!rt.cli_drive_ok) {
+                        .Degraded
+                    } else if (rt.cli_link_status == "online" && stream_ok) {
+                        .Healthy
+                    } else if (rt.cli_link_status == "reconnecting") {
+                        .Reconnecting
+                    } else {
+                        .Degraded
+                    }
                 } else {
                     s.telemetry.health = .Offline
                 }
@@ -1655,6 +1725,7 @@ priv fn on_msg(
             push_ui_log(mut s, "OK", "Selected Steam library: ${path}")
         }
         .StartHost => {
+            if (s.host_active) { return }
             if (s.host_ip.is_empty()) {
                 push_ui_log(mut s, "ERR", "Choose your Wi-Fi or Ethernet connection first.")
             } else if (s.host_drive.is_empty()) {

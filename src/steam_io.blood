@@ -592,6 +592,16 @@ pub fn detect_main_exe(dir: str, depth: i32) -> str needs { bshare.platform.WinN
 /// Builds a LanHare-compatible `WELCOME_JSON` payload for a host sharing `target_dir`.
 pub fn build_host_bundle_json(target_dir: str, nbd_active: bool) -> str needs { bshare.platform.WinNative } {
     let loc = find_steam_library(target_dir)
+    let games = scan_all_games(target_dir)
+    let has_steam_games = false
+    for i in 0..games.len() {
+        if (games[i].is_steam) {
+            has_steam_games = true
+            break
+        }
+    }
+    let has_steam_lib = loc.found && has_steam_games
+
     let b = std.bytes.Bytes.new()
     b.push_str("{\"nbd_active\":")
     b.push_str(if (nbd_active) { "true" } else { "false" })
@@ -604,12 +614,21 @@ pub fn build_host_bundle_json(target_dir: str, nbd_active: bool) -> str needs { 
     b.push_str("\",\"library_subpath\":\"")
     b.push_str(bshare.protocol.json_escape(loc.library_subpath))
     b.push_str("\",\"has_steam_lib\":")
-    b.push_str(if (loc.found) { "true" } else { "false" })
+    b.push_str(if (has_steam_lib) { "true" } else { "false" })
 
-    let vdf_b64 = if (loc.found) {
+    let vdf_b64 = if (has_steam_lib) {
         let vdf_path = bshare.win.join_win(loc.library_root, "libraryfolder.vdf")
         let vdf_bytes = bshare.win.read_file_bytes(vdf_path)
-        if (vdf_bytes.is_empty()) { "" } else { bshare.protocol.base64_encode(vdf_bytes) }
+        if (vdf_bytes.is_empty()) {
+            let vdf_alt = bshare.win.join_win(loc.steamapps_dir, "libraryfolder.vdf")
+            vdf_bytes = bshare.win.read_file_bytes(vdf_alt)
+        }
+        if (vdf_bytes.is_empty()) {
+            let def_vdf = "\"libraryfolder\"\r\n{\r\n\t\"contentid\"\t\t\"3018334982283450995\"\r\n\t\"label\"\t\t\"LanHare\"\r\n}\r\n"
+            bshare.protocol.base64_encode(std.bytes.of_str(def_vdf))
+        } else {
+            bshare.protocol.base64_encode(vdf_bytes)
+        }
     } else {
         ""
     }
@@ -617,7 +636,6 @@ pub fn build_host_bundle_json(target_dir: str, nbd_active: bool) -> str needs { 
     b.push_str(vdf_b64)
     b.push_str("\",\"games\":[")
 
-    let games = scan_all_games(target_dir)
     let first = true
     for i in 0..games.len() {
         let g = games[i]
@@ -812,10 +830,37 @@ pub fn attach_vhdx(vhd_path: str, letter: str) -> Result<str, str> needs { bshar
     .Ok(clean.clone())
 }
 
+/// Assigns client-side mounted paths (`<letter>\<subpath>\steamapps\common\<installdir>` or `<letter>\<installdir>`)
+/// so Play, Pick executable, and Open Folder work immediately on the joined PC.
+pub fn populate_client_game_paths(mut games: Vec<bshare.steam.GameEntry>, mount_letter: str, library_subpath: str) {
+    let base = if (mount_letter.ends_with("\\")) { mount_letter.clone() } else { "${mount_letter}\\" }
+    let lib_root = if (library_subpath.is_empty()) { base.clone() } else { bshare.win.join_win(base, library_subpath) }
+    let common = bshare.win.join_win(lib_root, "steamapps\\common")
+    for i in 0..games.len() {
+        let inst = games[i].installdir.trim()
+        if (games[i].is_steam) {
+            if (!inst.is_empty()) {
+                games[i].folder_path = bshare.win.join_win(common, inst)
+            }
+        } else if (!inst.is_empty() && inst != ".") {
+            games[i].folder_path = bshare.win.join_win(base, inst)
+        } else {
+            games[i].folder_path = base.clone()
+        }
+    }
+}
+
+pub struct ClientViewResult {
+    pub mount_folder: str
+    pub library_subpath: str
+    pub synced_count: u64
+    pub linked_count: u64
+}
+
 /// Prepares the writable client library view with patched `.vdf`/`.acf` files and safe NTFS directory junctions.
-pub fn prepare_client_view(host_key: str, bundle_json: str, backing_root: str) -> str needs { bshare.platform.WinNative } {
+pub fn prepare_client_view_info(host_key: str, bundle_json: str, backing_root: str) -> ClientViewResult needs { bshare.platform.WinNative } {
     let key = bshare.protocol.sanitize_host_key(host_key)
-    let data_dir = bshare.win.get_data_dir()
+    let data_dir = bshare.win.get_writable_data_dir()
     let client_dir = bshare.win.join_win(bshare.win.join_win(data_dir, "clients"), key)
     let _ = bshare.win.mkdir_all(client_dir)
 
@@ -827,6 +872,7 @@ pub fn prepare_client_view(host_key: str, bundle_json: str, backing_root: str) -
     let steamapps = bshare.win.join_win(lib_root, "steamapps")
     let common = bshare.win.join_win(steamapps, "common")
 
+    let steam_exe_dbl = detect_local_steam_exe(true)
     if (has_steam) {
         let _ = bshare.win.mkdir_all(common)
         let vdf_b64 = try { cur.field("libraryfolder_vdf_b64")?.as_str()? } catch { _ => "" }
@@ -834,7 +880,7 @@ pub fn prepare_client_view(host_key: str, bundle_json: str, backing_root: str) -
             let vb = bshare.protocol.base64_decode(vdf_b64)
             std.text.from_utf8(vb) catch { _ => "" }
         }
-        let patched_vdf = bshare.steam.patch_libraryfolder_vdf(raw_vdf, detect_local_steam_exe(false))
+        let patched_vdf = bshare.steam.patch_libraryfolder_vdf(raw_vdf, steam_exe_dbl)
         let _ = bshare.win.write_file_text(bshare.win.join_win(lib_root, "libraryfolder.vdf"), patched_vdf)
     }
 
@@ -844,12 +890,14 @@ pub fn prepare_client_view(host_key: str, bundle_json: str, backing_root: str) -
         if (bshare.win.is_dir(c1)) { c1 }
         else if (bshare.win.is_dir("${clean_back}\\SteamLibrary\\steamapps\\common")) { "${clean_back}\\SteamLibrary\\steamapps\\common" }
         else if (bshare.win.is_dir("${clean_back}\\steamapps\\common")) { "${clean_back}\\steamapps\\common" }
+        else if (bshare.win.is_dir("${clean_back}\\common")) { "${clean_back}\\common" }
         else { "" }
     } else {
         ""
     }
 
-    let steam_exe_dbl = detect_local_steam_exe(true)
+    let synced: u64 = 0
+    let linked: u64 = 0
     if ((try { cur.field("games")? }).ok() is .Some(games_arr)) {
         let ga = games_arr
         for _i in 0..512 {
@@ -857,6 +905,7 @@ pub fn prepare_client_view(host_key: str, bundle_json: str, backing_root: str) -
             let .Some(item) = item_opt else { break }
             let appid = try { item.field("appid")?.as_str()? } catch { _ => "" }
             let fname = try { item.field("filename")?.as_str()? } catch { _ => "" }
+            let gname = try { item.field("name")?.as_str()? } catch { _ => "" }
             let installdir = try { item.field("installdir")?.as_str()? } catch { _ => "" }
             let acf_b64 = try { item.field("content_b64")?.as_str()? } catch { _ => "" }
             let is_steam = try { item.field("is_steam")?.as_bool()? } catch { _ => true }
@@ -869,31 +918,67 @@ pub fn prepare_client_view(host_key: str, bundle_json: str, backing_root: str) -
                 let host_acf = std.text.from_utf8(hb) catch { _ => "" }
                 if (!host_acf.is_empty()) {
                     let patched = bshare.steam.patch_appmanifest_acf(host_acf, existing, steam_exe_dbl)
-                    let _ = bshare.win.write_file_text(dest_acf, patched)
+                    if (bshare.win.write_file_text(dest_acf, patched)) {
+                        synced += 1
+                    }
                 }
                 if (!installdir.is_empty() && !backing_common.is_empty()) {
                     let tgt = bshare.win.join_win(backing_common, installdir)
                     if (bshare.win.is_dir(tgt)) {
                         let lnk = bshare.win.join_win(common, installdir)
-                        let _ = bshare.platform.WinNative.create_junction(std.bytes.of_str(lnk), std.bytes.of_str(tgt))
+                        if (bshare.platform.WinNative.create_junction(std.bytes.of_str(lnk), std.bytes.of_str(tgt)) == 0) {
+                            linked += 1
+                        }
                     }
                 }
-            } else if (!clean_back.is_empty() && !installdir.is_empty()) {
-                let tgt = bshare.win.join_win(clean_back, installdir)
-                if (bshare.win.is_dir(tgt)) {
-                    let lnk = bshare.win.join_win(client_dir, installdir)
-                    let _ = bshare.platform.WinNative.create_junction(std.bytes.of_str(lnk), std.bytes.of_str(tgt))
+            } else if (!clean_back.is_empty()) {
+                let tgt = if (installdir.is_empty() || installdir == ".") { clean_back.clone() } else { bshare.win.join_win(clean_back, installdir) }
+                let link_name = if (installdir.is_empty() || installdir == ".") { gname } else { installdir }
+                if (!link_name.is_empty() && bshare.win.is_dir(tgt)) {
+                    let lnk = bshare.win.join_win(client_dir, link_name)
+                    if (bshare.platform.WinNative.create_junction(std.bytes.of_str(lnk), std.bytes.of_str(tgt)) == 0) {
+                        synced += 1
+                        linked += 1
+                    }
                 }
             }
         }
     }
-    client_dir
+
+    // Fallback: if non-Steam host shared an arbitrary folder with subfolders, link them directly
+    if (!has_steam && linked == 0 && !clean_back.is_empty() && bshare.win.is_dir(clean_back)) {
+        let bitems = bshare.win.list_dir(clean_back)
+        for i in 0..bitems.len() {
+            let bi = bitems[i]
+            if (!bi.is_dir || bshare.steam.should_skip_nonsteam_subdir(bi.name)) { continue }
+            let tgt = bshare.win.join_win(clean_back, bi.name)
+            let lnk = bshare.win.join_win(client_dir, bi.name)
+            if (bshare.platform.WinNative.create_junction(std.bytes.of_str(lnk), std.bytes.of_str(tgt)) == 0) {
+                linked += 1
+            }
+        }
+    }
+
+    ClientViewResult { mount_folder: client_dir, library_subpath: subpath, synced_count: synced, linked_count: linked }
+}
+
+pub fn prepare_client_view(host_key: str, bundle_json: str, backing_root: str) -> str needs { bshare.platform.WinNative } {
+    let res = prepare_client_view_info(host_key, bundle_json, backing_root)
+    res.mount_folder
 }
 
 /// Safely removes only NTFS reparse-point junctions under the client view (never touches target game data).
 pub fn cleanup_client_junctions(host_key: str, library_subpath: str) needs { bshare.platform.WinNative } {
     let key = bshare.protocol.sanitize_host_key(host_key)
-    let data_dir = bshare.win.get_data_dir()
+    let wdir = bshare.win.get_writable_data_dir()
+    cleanup_client_junctions_in(wdir, key, library_subpath)
+    let pdir = bshare.win.get_data_dir()
+    if (!bshare.protocol.equals_ci(pdir, wdir)) {
+        cleanup_client_junctions_in(pdir, key, library_subpath)
+    }
+}
+
+priv fn cleanup_client_junctions_in(data_dir: str, key: str, library_subpath: str) needs { bshare.platform.WinNative } {
     let base = bshare.win.join_win(bshare.win.join_win(data_dir, "clients"), key)
     let lib = if (library_subpath.is_empty()) { base.clone() } else { bshare.win.join_win(base, library_subpath) }
     remove_reparse_children(bshare.win.join_win(lib, "steamapps\\common"))

@@ -123,11 +123,16 @@ pub fn parse_appmanifest(content: str) -> Option<GameEntry> {
 
 /// Patches `libraryfolder.vdf` so `"launcher"` points to the client's local `steam.exe`.
 pub fn patch_libraryfolder_vdf(raw_vdf: str, client_steam_exe: str) -> str {
+    let input = if (raw_vdf.trim().is_empty()) {
+        "\"libraryfolder\"\r\n{\r\n\t\"contentid\"\t\t\"3018334982283450995\"\r\n\t\"label\"\t\t\"LanHare\"\r\n}\r\n"
+    } else {
+        raw_vdf.clone()
+    }
     let out: Vec<str> = []
     let replaced = false
     let depth: i32 = 0
     let close_idx: Option<u64> = .None
-    let lines = raw_vdf.lines()
+    let lines = input.lines()
     for i in 0..lines.len() {
         let raw = lines[i]
         let line = if (raw.ends_with("\r")) { raw[0..(raw.len() - 1)].clone() } else { raw.clone() }

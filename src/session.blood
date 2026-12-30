@@ -32,6 +32,13 @@ pub struct RuntimeState {
     pub next_client_id: u64 = 1
 
     pub cli_connected: bool = false
+    pub cli_connecting: bool = false
+    pub cli_disconnecting: bool = false
+    pub cli_connect_req: bool = false
+    pub cli_connect_target: str = ""
+    pub cli_connect_letter: str = ""
+    pub cli_disconnect_req: bool = false
+    pub cli_games_dirty: bool = false
     pub cli_host_ip: str = ""
     pub cli_mount_letter: str = "G:"
     pub cli_mount_status: str = ""
@@ -356,13 +363,31 @@ priv fn handle_host_client(
     }
 }
 
+priv fn serve_nbd_conn(
+    cs: u64,
+    move backing_sh: std.sync.Shared<bshare.nbd_srv.ExportBacking>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move bytes_served: std.sync.Shared<std.sync.Atomic<u64>>,
+    move requests_served: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { bshare.platform.WinNative } {
+    defer {
+        std.sync.Shared.release(move backing_sh)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_atomic(move bytes_served)
+        std.sync.Shared.release_atomic(move requests_served)
+    }
+    backing_sh.with { backing =>
+        bshare.nbd_srv.serve_client(cs, backing, stop, bytes_served, requests_served)
+    }
+}
+
 /// Starts the host NBD server accept loop using a shared read-only export backing.
 pub fn run_host_nbd_server(
     move backing_sh: std.sync.Shared<bshare.nbd_srv.ExportBacking>,
     move stop: std.sync.Shared<std.sync.Atomic<bool>>,
     move bytes_served: std.sync.Shared<std.sync.Atomic<u64>>,
     move requests_served: std.sync.Shared<std.sync.Atomic<u64>>,
-) needs { bshare.platform.WinNative } {
+) needs { bshare.platform.WinNative, std.tasks.Tasks } {
     defer {
         std.sync.Shared.release(move backing_sh)
         std.sync.Shared.release_atomic(move stop)
@@ -375,17 +400,28 @@ pub fn run_host_nbd_server(
 
     let ip_buf = Vec.filled<u8>(64, 0)
     let ip_len = Vec.filled<u32>(1, 0)
-    while (!stop.with { a => a.load(.Acquire) }) {
-        let cs = bshare.platform.WinNative.tcp_accept(
-            lsock,
-            mut ip_buf.items.slice_mut(0, 64),
-            mut ip_len.items.slice_mut(0, 1),
-        )
-        if (cs != 0) {
-            backing_sh.with { backing =>
-                bshare.nbd_srv.serve_client(cs, backing, stop, bytes_served, requests_served)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (!stop.with { a => a.load(.Acquire) }) {
+            let cs = bshare.platform.WinNative.tcp_accept(
+                lsock,
+                mut ip_buf.items.slice_mut(0, 64),
+                mut ip_len.items.slice_mut(0, 1),
+            )
+            if (cs != 0) {
+                let t = fork {
+                    serve_nbd_conn(
+                        cs,
+                        backing_sh.share(),
+                        stop.share(),
+                        bytes_served.share(),
+                        requests_served.share(),
+                    )
+                }
+                tasks.push_linear(move t)
             }
         }
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
     }
 }
 
@@ -493,7 +529,7 @@ pub fn host_supervisor_loop(
 
 /// Reads client CoW proxy telemetry written by `--iscsi-proxy` to `cow_cache\proxy_stats.json`.
 pub fn read_client_proxy_stats(rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>) needs { bshare.platform.WinNative } {
-    let p = bshare.win.join_win(bshare.win.join_win(bshare.win.get_data_dir(), "cow_cache"), "proxy_stats.json")
+    let p = bshare.win.join_win(bshare.win.join_win(bshare.win.get_writable_data_dir(), "cow_cache"), "proxy_stats.json")
     let txt = bshare.win.read_file_text(p)
     if (txt.is_empty()) { return }
     let cur = std.json.Cursor.new(std.bytes.of_str(txt))
@@ -517,11 +553,77 @@ pub fn read_client_proxy_stats(rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeS
     }
 }
 
+priv fn ps_escape_single(s: str) -> str {
+    s.replace("'", "''")
+}
+
+/// Background worker that handles client connect/disconnect requests off the UI thread.
+pub fn client_supervisor_loop(
+    move rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+) needs { bshare.platform.WinNative } {
+    defer std.sync.Shared.release_mutex(move rt_mutex)
+    loop {
+        let stopping = false
+        let do_conn = false
+        let do_disc = false
+        let target = ""
+        let pref_ltr = ""
+        rt_mutex.with_mutex { rt =>
+            stopping = rt.app_stopping
+            if (rt.cli_disconnect_req) {
+                do_disc = true
+                rt.cli_disconnect_req = false
+                rt.cli_disconnecting = true
+            } else if (rt.cli_connect_req) {
+                do_conn = true
+                rt.cli_connect_req = false
+                rt.cli_connecting = true
+                target = rt.cli_connect_target.clone()
+                pref_ltr = rt.cli_connect_letter.clone()
+            }
+        }
+        if (stopping) { break }
+        if (do_disc) {
+            disconnect_client(rt_mutex)
+            rt_mutex.with_mutex { rt =>
+                rt.cli_disconnecting = false
+                rt.cli_games_dirty = true
+            }
+            continue
+        }
+        if (do_conn) {
+            match connect_client(target, pref_ltr, rt_mutex) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    let err_s = bshare.win.local_hms()
+                    rt_mutex.with_mutex { rt =>
+                        rt.push_log(err_s, "ERR", e)
+                    }
+                }
+            }
+            rt_mutex.with_mutex { rt =>
+                rt.cli_connecting = false
+            }
+            continue
+        }
+        bshare.platform.WinNative.sleep_ms(100)
+    }
+}
+
 /// Connects to a host control server, prepares the local client view + junctions, and optionally launches `--iscsi-proxy`.
 pub fn connect_client(
     raw_target: str,
     preferred_letter: str,
     rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+) -> Result<str, str> needs { bshare.platform.WinNative } {
+    connect_client_mode(raw_target, preferred_letter, rt_mutex, false)
+}
+
+pub fn connect_client_mode(
+    raw_target: str,
+    preferred_letter: str,
+    rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    force_remote_iscsi: bool,
 ) -> Result<str, str> needs { bshare.platform.WinNative } {
     let local_codes: Map<str, str> = Map.new()
     rt_mutex.with_mutex { rt =>
@@ -562,10 +664,12 @@ pub fn connect_client(
     let cur = std.json.Cursor.new(std.bytes.of_str(bundle_json))
     let host_drv = try { cur.field("host_drive")?.as_str()? } catch { _ => "" }
     let nbd_active = try { cur.field("nbd_active")?.as_bool()? } catch { _ => false }
+    let has_steam_lib = try { cur.field("has_steam_lib")?.as_bool()? } catch { _ => false }
     let subpath = try { cur.field("library_subpath")?.as_str()? } catch { _ => "" }
     let games = bshare.library.parse_bundle_games(bundle_json)
-    let local_host = is_local_ip(host_ip)
+    let local_host = !force_remote_iscsi && is_local_ip(host_ip)
 
+    let data_dir = bshare.win.get_writable_data_dir()
     let backing_root = ""
     let daemon_pid: u32 = 0
     let stop_ev = ""
@@ -575,11 +679,20 @@ pub fn connect_client(
         backing_root = host_drv.clone()
         mount_note = "Local host share • ${letter}\\"
     } else if (nbd_active) {
-        let data_dir = bshare.win.get_data_dir()
         let ov_dir = bshare.win.join_win(data_dir, "cow_cache")
         let _ = bshare.win.mkdir_all(ov_dir)
-        stop_ev = "BShareIscsiStop_${bshare.win.now_ms()}"
-        if (bshare.platform.WinNative.local_port_listening(bshare.protocol.ISCSI_PORT) == 0) {
+        let stats_p = bshare.win.join_win(ov_dir, "proxy_stats.json")
+        if (bshare.platform.WinNative.local_port_listening(bshare.protocol.ISCSI_PORT) != 0) {
+            let st_txt = bshare.win.read_file_text(stats_p)
+            if (!st_txt.is_empty()) {
+                let scur = std.json.Cursor.new(std.bytes.of_str(st_txt))
+                let prev_ip = try { scur.field("host_ip")?.as_str()? } catch { _ => "" }
+                if (!prev_ip.is_empty() && prev_ip != host_ip) {
+                    return .Err("Another LanHare proxy is active for ${prev_ip}. Disconnect first.")
+                }
+            }
+        } else {
+            stop_ev = "LanHareIscsiStop_${bshare.win.now_ms()}"
             daemon_pid = bshare.platform.WinNative.launch_detached_proxy(
                 std.bytes.of_str(host_ip),
                 std.bytes.of_str(ov_dir),
@@ -587,45 +700,152 @@ pub fn connect_client(
                 bshare.protocol.ISCSI_PORT,
                 std.bytes.of_str(stop_ev),
             )
-            for _w in 0..20 {
-                if (bshare.platform.WinNative.local_port_listening(bshare.protocol.ISCSI_PORT) != 0) { break }
+            if (daemon_pid == 0) {
+                return .Err("Failed to launch local iSCSI proxy.")
+            }
+            let listening = false
+            for _w in 0..60 {
+                if (bshare.platform.WinNative.local_port_listening(bshare.protocol.ISCSI_PORT) != 0) {
+                    listening = true
+                    break
+                }
+                if (bshare.platform.WinNative.is_pid_alive(daemon_pid) == 0) {
+                    break
+                }
                 bshare.platform.WinNative.sleep_ms(100)
             }
+            if (!listening) {
+                let _ = bshare.platform.WinNative.open_and_signal_event(std.bytes.of_str(stop_ev))
+                return .Err("Local iSCSI proxy failed to start listening on port 3260.")
+            }
         }
+
         let bdir = bshare.win.join_win(bshare.win.join_win(data_dir, "clients"), "_backing")
         let _ = bshare.win.mkdir_all(bdir)
         let _ = bshare.platform.WinNative.set_hidden(std.bytes.of_str(bdir))
-        let ps = "$$ErrorActionPreference='SilentlyContinue'; Set-Service msiscsi -StartupType Automatic; Start-Service msiscsi; $$iqn='${bshare.protocol.ISCSI_TARGET_IQN}'; if(-not(Get-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260)){New-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260 | Out-Null}; if(-not(Get-IscsiSession|Where-Object{$$_.TargetNodeAddress -eq $$iqn})){Connect-IscsiTarget -NodeAddress $$iqn -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260 -IsPersistent $$false | Out-Null}; $$d=Get-Disk|Where-Object{$$_.BusType -eq 'iSCSI' -and $$_.FriendlyName -like '*LANHARE*'}|Select-Object -First 1; if($$d){if($$d.IsOffline){Set-Disk -Number $$d.Number -IsOffline $$false}; if($$d.IsReadOnly){Set-Disk -Number $$d.Number -IsReadOnly $$false}; $$pt=Get-Partition -DiskNumber $$d.Number|Where-Object{$$_.Type -ne 'Reserved'}|Select-Object -First 1; if($$pt -and -not($$pt.AccessPaths|Where-Object{$$_ -notlike '\\\\?\\*'})){Add-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AccessPath '${bdir}'}}"
+        let res_path = bshare.win.join_win(data_dir, "iscsi_mount_result.txt")
+        let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(res_path))
+        let avoid_ch = if (!letter.is_empty()) { letter[0..1].clone() } else { "G" }
+        let bdir_esc = ps_escape_single(bdir)
+        let res_esc = ps_escape_single(res_path)
+        let ps_b = std.bytes.Bytes.new()
+        ps_b.push_str("$$ErrorActionPreference='SilentlyContinue'\r\n")
+        ps_b.push_str("$$res='${res_esc}'\r\n")
+        ps_b.push_str("$$iqn='${bshare.protocol.ISCSI_TARGET_IQN}'\r\n")
+        ps_b.push_str("$$bdir='${bdir_esc}'\r\n")
+        ps_b.push_str("$$avoid='${avoid_ch}'\r\n")
+        ps_b.push_str("if(-not(Test-Path $$bdir)){New-Item -ItemType Directory -Path $$bdir -Force|Out-Null}\r\n")
+        ps_b.push_str("Set-Service -Name msiscsi -StartupType Automatic\r\n")
+        ps_b.push_str("Start-Service -Name msiscsi\r\n")
+        ps_b.push_str("if(Get-Command New-IscsiTargetPortal -ErrorAction SilentlyContinue){\r\n")
+        ps_b.push_str("  $$p=Get-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260\r\n")
+        ps_b.push_str("  if(-not $$p){New-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260|Out-Null}\r\n")
+        ps_b.push_str("  else{Update-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260|Out-Null}\r\n")
+        ps_b.push_str("  $$s=Get-IscsiSession|Where-Object{$$_.TargetNodeAddress -eq $$iqn}\r\n")
+        ps_b.push_str("  if(-not $$s){Connect-IscsiTarget -NodeAddress $$iqn -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260 -IsPersistent $$false|Out-Null}\r\n")
+        ps_b.push_str("}\r\n")
+        ps_b.push_str("$$s2=Get-IscsiSession|Where-Object{$$_.TargetNodeAddress -eq $$iqn}\r\n")
+        ps_b.push_str("if(-not $$s2){& iscsicli.exe AddTargetPortal 127.0.0.1 3260|Out-Null; & iscsicli.exe QLoginTarget $$iqn|Out-Null}\r\n")
+        ps_b.push_str("$$d=$$null\r\n")
+        ps_b.push_str("for($$i=0;$$i -lt 24;$$i++){\r\n")
+        ps_b.push_str("  $$d=Get-Disk|Where-Object{$$_.BusType -eq 'iSCSI' -and ($$_.Model -like '*LANHARE*' -or $$_.FriendlyName -like '*LANHARE*' -or $$_.FriendlyName -like '*ISCSI COW*')}|Select-Object -First 1\r\n")
+        ps_b.push_str("  if($$d){break}\r\n")
+        ps_b.push_str("  Start-Sleep -Milliseconds 250\r\n")
+        ps_b.push_str("}\r\n")
+        ps_b.push_str("if(-not $$d){Set-Content -Path $$res -Value 'ERR=Windows iSCSI disk did not appear.' -Encoding UTF8; exit 1}\r\n")
+        ps_b.push_str("if($$d.IsOffline){Set-Disk -Number $$d.Number -IsOffline $$false}\r\n")
+        ps_b.push_str("if($$d.IsReadOnly){Set-Disk -Number $$d.Number -IsReadOnly $$false}\r\n")
+        ps_b.push_str("Update-Disk -Number $$d.Number\r\n")
+        ps_b.push_str("$$parts=$$null\r\n")
+        ps_b.push_str("for($$pi=0;$$pi -lt 20;$$pi++){\r\n")
+        ps_b.push_str("  $$parts=Get-Partition -DiskNumber $$d.Number|Where-Object{$$_.Type -ne 'Reserved' -and $$_.Size -gt 10KB}\r\n")
+        ps_b.push_str("  if($$parts){break}\r\n")
+        ps_b.push_str("  Start-Sleep -Milliseconds 250\r\n")
+        ps_b.push_str("}\r\n")
+        ps_b.push_str("if(-not $$parts){Set-Content -Path $$res -Value 'ERR=No readable partition found on remote disk.' -Encoding UTF8; exit 1}\r\n")
+        ps_b.push_str("$$used=@([IO.DriveInfo]::GetDrives()|ForEach-Object{$$_.Name.Substring(0,1).ToUpper()})\r\n")
+        ps_b.push_str("$$cand='Z','Y','X','W','V','U','T','S','R','Q','P'|Where-Object{$$_ -ne $$avoid -and ($$used -notcontains $$_)}|Select-Object -First 1\r\n")
+        ps_b.push_str("$$mounted=''\r\n")
+        ps_b.push_str("foreach($$pt in $$parts){\r\n")
+        ps_b.push_str("  $$ex=@($$pt.AccessPaths|Where-Object{$$_ -and $$_ -notlike '\\\\?\\*'})\r\n")
+        ps_b.push_str("  if($$ex.Count -gt 0){$$mounted=$$ex[0]; break}\r\n")
+        ps_b.push_str("  Add-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AccessPath $$bdir\r\n")
+        ps_b.push_str("  $$after=@((Get-Partition -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber).AccessPaths|Where-Object{$$_ -and $$_ -notlike '\\\\?\\*'})\r\n")
+        ps_b.push_str("  if($$after.Count -gt 0){$$mounted=$$after[0]; break}\r\n")
+        ps_b.push_str("  if($$cand){Add-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AccessPath \"$${cand}:\"}\r\n")
+        ps_b.push_str("  else{Add-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AssignDriveLetter}\r\n")
+        ps_b.push_str("  $$after2=@((Get-Partition -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber).AccessPaths|Where-Object{$$_ -and $$_ -notlike '\\\\?\\*'})\r\n")
+        ps_b.push_str("  if($$after2.Count -gt 0){$$mounted=$$after2[0]; break}\r\n")
+        ps_b.push_str("}\r\n")
+        ps_b.push_str("if($$mounted){Set-Content -Path $$res -Value ('BACKING=' + $$mounted) -Encoding UTF8; exit 0}\r\n")
+        ps_b.push_str("Set-Content -Path $$res -Value 'ERR=Could not mount iSCSI partition.' -Encoding UTF8; exit 1\r\n")
+        let ps = ps_b.to_str() catch { _ => "" }
         let ps_out = Vec.filled<u8>(64, 0)
-        let _ = bshare.platform.WinNative.run_ps_hidden(std.bytes.of_str(ps), 1, mut ps_out.items.slice_mut(0, 64))
-        backing_root = bdir
-        mount_note = "Windows iSCSI CoW • ${letter}\\"
+        let ps_rc = bshare.platform.WinNative.run_ps_hidden(std.bytes.of_str(ps), 1, mut ps_out.items.slice_mut(0, 64))
+        let res_txt = bshare.win.read_file_text(res_path).trim()
+        let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(res_path))
+
+        if (res_txt.starts_with("BACKING=")) {
+            backing_root = res_txt[8..res_txt.len()].clone().trim()
+            if (backing_root.len() >= 2 && backing_root.byte(1) == ':' && (backing_root.len() == 2 || backing_root.len() == 3)) {
+                bshare.win.hide_drive_letter(backing_root)
+            }
+        } else {
+            if (!stop_ev.is_empty()) {
+                let _ = bshare.platform.WinNative.open_and_signal_event(std.bytes.of_str(stop_ev))
+            }
+            let detail = if (res_txt.starts_with("ERR=")) {
+                res_txt[4..res_txt.len()].clone().trim()
+            } else if (ps_rc != 0) {
+                "Windows iSCSI setup failed (allow Administrator UAC prompt)."
+            } else {
+                "Could not locate mounted iSCSI volume."
+            }
+            return .Err(detail)
+        }
+        mount_note = "Windows iSCSI CoW"
     } else {
-        mount_note = "Metadata synced (NBD inactive) • ${letter}\\"
+        mount_note = "Metadata synced (NBD inactive)"
     }
 
-    let mount_folder = bshare.library.prepare_client_view(host_ip, bundle_json, backing_root)
-    let _ = bshare.platform.WinNative.map_subst_drive(std.bytes.of_str(letter), std.bytes.of_str(mount_folder))
-    let _ = bshare.platform.WinNative.notify_drive_change(1, std.bytes.of_str("${letter}\\"))
+    let view = bshare.library.prepare_client_view_info(host_ip, bundle_json, backing_root)
+    let chosen_letter = letter.clone()
+    let map_rc = bshare.platform.WinNative.map_subst_drive(std.bytes.of_str(chosen_letter), std.bytes.of_str(view.mount_folder))
+    if (map_rc == -3) {
+        chosen_letter = bshare.win.pick_free_drive_letter(chosen_letter)
+        map_rc = bshare.platform.WinNative.map_subst_drive(std.bytes.of_str(chosen_letter), std.bytes.of_str(view.mount_folder))
+    }
+    if (map_rc != 0) {
+        bshare.library.cleanup_client_junctions(host_ip, view.library_subpath)
+        if (!stop_ev.is_empty()) {
+            let _ = bshare.platform.WinNative.open_and_signal_event(std.bytes.of_str(stop_ev))
+        }
+        return .Err("Windows could not map drive ${chosen_letter}\\ (code ${map_rc}).")
+    }
+    let _ = bshare.platform.WinNative.notify_drive_change(1, std.bytes.of_str("${chosen_letter}\\"))
     let _ = bshare.win.reg_set(bshare.protocol.REG_KEY_BSHARE, "LastHostIp", host_ip)
 
-    let now_s = bshare.win.local_hms()
+    bshare.library.populate_client_game_paths(mut games, chosen_letter, view.library_subpath)
     let gcount = games.len()
+    let steam_tip = if (has_steam_lib) { " • In Steam: Settings → Storage → Add Drive → ${chosen_letter}\\" } else { "" }
+    let full_note = "${mount_note} • ${chosen_letter}\\ (${gcount} game(s))${steam_tip}"
+    let now_s = bshare.win.local_hms()
     rt_mutex.with_mutex { rt =>
         rt.cli_connected = true
         rt.cli_host_ip = host_ip.clone()
-        rt.cli_mount_letter = letter.clone()
-        rt.cli_mount_status = mount_note.clone()
+        rt.cli_mount_letter = chosen_letter.clone()
+        rt.cli_mount_status = full_note.clone()
         rt.cli_link_status = "online"
-        rt.cli_library_subpath = subpath
+        rt.cli_library_subpath = view.library_subpath
         rt.cli_daemon_pid = daemon_pid
         rt.cli_stop_event = stop_ev
         rt.cli_is_local = local_host
         rt.cli_games = move games
+        rt.cli_games_dirty = true
         rt.rtt_ms = rtt
-        rt.push_log(now_s, "OK", "Joined ${host_ip} on ${letter}\\ (${gcount} games)")
+        rt.push_log(now_s, "OK", "Joined ${host_ip} on ${chosen_letter}\\ (${gcount} games, ${view.linked_count} linked)${steam_tip}")
     }
-    .Ok(mount_note)
+    .Ok(full_note)
 }
 
 /// Disconnects the client drive, removes NTFS junctions cleanly, disconnects msiscsi, and stops `--iscsi-proxy`.
@@ -635,16 +855,19 @@ pub fn disconnect_client(rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>
     let subpath = ""
     let pid: u32 = 0
     let stop_ev = ""
+    let is_local = false
     rt_mutex.with_mutex { rt =>
         host_ip = rt.cli_host_ip.clone()
         letter = rt.cli_mount_letter.clone()
         subpath = rt.cli_library_subpath.clone()
         pid = rt.cli_daemon_pid
         stop_ev = rt.cli_stop_event.clone()
+        is_local = rt.cli_is_local
         rt.cli_connected = false
         rt.cli_link_status = "offline"
         rt.cli_mount_status = "Disconnected"
         rt.cli_games = []
+        rt.cli_games_dirty = true
     }
 
     if (!letter.is_empty()) {
@@ -654,25 +877,40 @@ pub fn disconnect_client(rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>
     if (!host_ip.is_empty()) {
         bshare.library.cleanup_client_junctions(host_ip, subpath)
     }
+    if (!is_local || !stop_ev.is_empty() || pid != 0) {
+        let bdir = bshare.win.join_win(bshare.win.join_win(bshare.win.get_writable_data_dir(), "clients"), "_backing")
+        let bdir_esc = ps_escape_single(bdir)
+        let ps_b = std.bytes.Bytes.new()
+        ps_b.push_str("$$ErrorActionPreference='SilentlyContinue'\r\n")
+        ps_b.push_str("$$iqn='${bshare.protocol.ISCSI_TARGET_IQN}'\r\n")
+        ps_b.push_str("$$bdir='${bdir_esc}'\r\n")
+        ps_b.push_str("$$d=Get-Disk|Where-Object{$$_.BusType -eq 'iSCSI' -and ($$_.Model -like '*LANHARE*' -or $$_.FriendlyName -like '*LANHARE*' -or $$_.FriendlyName -like '*ISCSI COW*')}|Select-Object -First 1\r\n")
+        ps_b.push_str("if($$d){foreach($$pt in (Get-Partition -DiskNumber $$d.Number)){Remove-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AccessPath $$bdir}}\r\n")
+        ps_b.push_str("Get-IscsiSession|Where-Object{$$_.TargetNodeAddress -eq $$iqn}|Disconnect-IscsiTarget -Confirm:$$false\r\n")
+        ps_b.push_str("Remove-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260 -Confirm:$$false\r\n")
+        let ps = ps_b.to_str() catch { _ => "" }
+        let ps_out = Vec.filled<u8>(64, 0)
+        let _ = bshare.platform.WinNative.run_ps_hidden(std.bytes.of_str(ps), 1, mut ps_out.items.slice_mut(0, 64))
+    }
+    bshare.win.unhide_lanhare_drives()
     if (!stop_ev.is_empty()) {
         let _ = bshare.platform.WinNative.open_and_signal_event(std.bytes.of_str(stop_ev))
     }
     if (pid != 0) {
-        let _ = bshare.platform.WinNative.wait_pid(pid, 3000)
+        let _ = bshare.platform.WinNative.wait_pid(pid, 3500)
     }
-    let ps = "$$ErrorActionPreference='SilentlyContinue'; $$iqn='${bshare.protocol.ISCSI_TARGET_IQN}'; Get-IscsiSession|Where-Object{$$_.TargetNodeAddress -eq $$iqn}|Disconnect-IscsiTarget -Confirm:$$false; Remove-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260 -Confirm:$$false"
-    let ps_out = Vec.filled<u8>(64, 0)
-    let _ = bshare.platform.WinNative.run_ps_hidden(std.bytes.of_str(ps), 1, mut ps_out.items.slice_mut(0, 64))
 
     let now_s = bshare.win.local_hms()
     rt_mutex.with_mutex { rt =>
+        rt.cli_daemon_pid = 0
+        rt.cli_stop_event = ""
         rt.push_log(now_s, "INFO", "Disconnected ${letter}\\ cleanly.")
     }
 }
 
 /// Resets the local CoW overlay cache (`cow_data.bin`, `cow_index.bin`, `proxy_stats.json`).
 pub fn reset_cow_cache() -> bool needs { bshare.platform.WinNative } {
-    let ov = bshare.win.join_win(bshare.win.get_data_dir(), "cow_cache")
+    let ov = bshare.win.join_win(bshare.win.get_writable_data_dir(), "cow_cache")
     let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(bshare.win.join_win(ov, "cow_data.bin")))
     let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(bshare.win.join_win(ov, "cow_index.bin")))
     let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(bshare.win.join_win(ov, "proxy_stats.json")))

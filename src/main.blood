@@ -117,6 +117,8 @@ pub struct AppState {
     pub join_input: str = ""
     pub mount_letter: str = "G:"
     pub cli_connected: bool = false
+    pub cli_connecting: bool = false
+    pub cli_disconnecting: bool = false
     pub cli_host_ip: str = ""
     pub cli_mount_letter: str = "G:"
     pub cli_mount_status: str = ""
@@ -1057,7 +1059,7 @@ priv fn draw_join(s: AppState, mut v: ui.View<Msg>) {
                         v.row("pa_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
                             if (p.nbd_active) { pill_ok(mut v, "pb_${i}", "Ready") }
                             else { pill_warn(mut v, "pb_${i}", "List only") }
-                            primary_btn(mut v, "pj_${i}", "Join", .ConnectTarget { target: p.ip.clone() })
+                            primary_btn(mut v, "pj_${i}", if (s.cli_connecting) { "Joining..." } else { "Join" }, .ConnectTarget { target: p.ip.clone() })
                         }
                     }
                 }
@@ -1076,12 +1078,15 @@ priv fn draw_join(s: AppState, mut v: ui.View<Msg>) {
                     drive_letter_picker(mut v, "j_ltr_pick", s.mount_letter, .StepMountLetter { forward: false }, .StepMountLetter { forward: true })
                 }
                 if (s.cli_connected) {
-                    danger_btn(mut v, "btn_disc", "Disconnect", .DisconnectClient)
+                    danger_btn(mut v, "btn_disc", if (s.cli_disconnecting) { "Disconnecting..." } else { "Disconnect" }, .DisconnectClient)
                 } else {
-                    primary_btn(mut v, "btn_conn", "Connect", .ConnectTarget { target: s.join_input.clone() })
+                    primary_btn(mut v, "btn_conn", if (s.cli_connecting) { "Connecting..." } else { "Connect" }, .ConnectTarget { target: s.join_input.clone() })
                 }
             }
-            if (!s.last_host_ip.is_empty() && !s.cli_connected) {
+            if (s.cli_connecting) {
+                v.text("c_wait", "Connecting to friend and mounting drive — this can take a few seconds...", ms)
+            }
+            if (!s.last_host_ip.is_empty() && !s.cli_connected && !s.cli_connecting) {
                 v.row("last_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     v.text("ll", "Last joined: ${s.last_host_ip}", ms)
                     secondary_btn(mut v, "btn_reconn", "Join Again", .ConnectTarget { target: s.last_host_ip.clone() })
@@ -1089,7 +1094,13 @@ priv fn draw_join(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
             if (s.cli_connected) {
-                v.text("cm", "Connected to ${s.cli_host_ip} as drive ${s.cli_mount_letter}\\ — open the Games tab to play!", bs)
+                v.row("c_ok_row", ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.col("c_ok_col", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("cm", "Connected to ${s.cli_host_ip} as drive ${s.cli_mount_letter}\\", bs)
+                        v.text("cm_tip", "To show these games in Steam: Settings → Storage → Add Drive → ${s.cli_mount_letter}\\", ms)
+                    }
+                    secondary_btn(mut v, "btn_open_drv", "Open ${s.cli_mount_letter}\\", .OpenGameFolder { path: "${s.cli_mount_letter}\\" })
+                }
             }
         }
     }
@@ -1180,10 +1191,18 @@ priv fn draw_games(s: AppState, mut v: ui.View<Msg>) {
         v.col("g_list", ui.Box { gap: 8.0, style: cs }) { mut v =>
             v.row("gl_hdr", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.text("gl_t", "Your Games (${s.games.len()})", ts)
-                if (s.cli_connected) { pill_ok(mut v, "gl_src", "FROM FRIEND") }
-                else if (s.host_active) { pill_ok(mut v, "gl_src", "SHARING LIVE") }
-                else if (!s.host_drive.is_empty()) { pill_purple(mut v, "gl_src", "SELECTED FOLDER") }
-                else if (!s.steam_dirs.is_empty()) { pill_purple(mut v, "gl_src", "FROM STEAM") }
+                v.row("gl_hdr_r", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    if (s.cli_connected) {
+                        secondary_btn(mut v, "gl_open_drv", "Open ${s.cli_mount_letter}\\", .OpenGameFolder { path: "${s.cli_mount_letter}\\" })
+                        pill_ok(mut v, "gl_src", "FROM FRIEND")
+                    }
+                    else if (s.host_active) { pill_ok(mut v, "gl_src", "SHARING LIVE") }
+                    else if (!s.host_drive.is_empty()) { pill_purple(mut v, "gl_src", "SELECTED FOLDER") }
+                    else if (!s.steam_dirs.is_empty()) { pill_purple(mut v, "gl_src", "FROM STEAM") }
+                }
+            }
+            if (s.cli_connected && !s.cli_mount_letter.is_empty()) {
+                v.text("gl_steam_tip", "Mounted at ${s.cli_mount_letter}\\ — to see these games in Steam: Settings → Storage → Add Drive → ${s.cli_mount_letter}\\", ms)
             }
             let q = bshare.protocol.ascii_lower(s.game_search.trim())
             let shown: u64 = 0
@@ -1522,6 +1541,8 @@ priv fn on_msg(
             }
             let now = bshare.win.now_ms()
             let host_nbd_b = nbd_bytes.with { a => a.load(.Relaxed) }
+            let cli_games_sync = false
+            let cli_now_connected = false
             rt_mutex.with_mutex { rt =>
                 s.discovered = rt.discovered.clone()
                 s.host_active = rt.host_active
@@ -1531,10 +1552,20 @@ priv fn on_msg(
                 s.host_invite_mode = rt.host_invite_mode.clone()
                 s.host_clients = rt.host_clients.clone()
                 s.cli_connected = rt.cli_connected
+                s.cli_connecting = rt.cli_connecting
+                s.cli_disconnecting = rt.cli_disconnecting
                 s.cli_host_ip = rt.cli_host_ip.clone()
                 s.cli_mount_letter = rt.cli_mount_letter.clone()
                 s.cli_mount_status = rt.cli_mount_status.clone()
                 s.cli_link_status = rt.cli_link_status.clone()
+                if (rt.cli_games_dirty) {
+                    rt.cli_games_dirty = false
+                    cli_games_sync = true
+                    cli_now_connected = rt.cli_connected
+                    if (rt.cli_connected) {
+                        s.games = rt.cli_games.clone()
+                    }
+                }
                 s.telemetry.rtt_ms = rt.rtt_ms
                 s.telemetry.active_clients = rt.host_clients.len()
                 s.telemetry.nbd_active = rt.host_nbd_active
@@ -1565,6 +1596,15 @@ priv fn on_msg(
                         for i in (s.logs.len() - 80)..s.logs.len() { kept.push(s.logs[i].clone()) }
                         s.logs = move kept
                     }
+                }
+            }
+            if (cli_games_sync) {
+                s.drives = bshare.win.list_system_drives()
+                s.free_letters = bshare.library.list_free_letters()
+                if (!cli_now_connected) {
+                    s.steam_dirs = bshare.library.detect_steam_dirs(s.drives)
+                    ensure_free_letter_defaults(mut s)
+                    refresh_games_view(mut s)
                 }
             }
             s.telemetry.sample(now)
@@ -1681,35 +1721,25 @@ priv fn on_msg(
             s.mount_letter = bshare.protocol.step_drive_letter(s.mount_letter, s.free_letters, forward)
         }
         .ConnectTarget { target } => {
+            if (s.cli_connecting || s.cli_disconnecting) { return }
             let ltr = bshare.protocol.normalize_drive_letter(s.mount_letter) ?? "G:"
-            match bshare.session.connect_client(target, ltr, rt_mutex) {
-                .Ok(note) => {
-                    rt_mutex.with_mutex { rt =>
-                        s.cli_connected = rt.cli_connected
-                        s.cli_host_ip = rt.cli_host_ip.clone()
-                        s.cli_mount_letter = rt.cli_mount_letter.clone()
-                        s.cli_mount_status = rt.cli_mount_status.clone()
-                        s.cli_link_status = rt.cli_link_status.clone()
-                        s.games = rt.cli_games.clone()
-                    }
-                    s.drives = bshare.win.list_system_drives()
-                    s.free_letters = bshare.library.list_free_letters()
-                    push_ui_log(mut s, "OK", note)
-                }
-                .Err(e) => push_ui_log(mut s, "ERR", e)
+            s.cli_connecting = true
+            rt_mutex.with_mutex { rt =>
+                rt.cli_connect_target = target.clone()
+                rt.cli_connect_letter = ltr
+                rt.cli_connect_req = true
+                rt.cli_connecting = true
             }
+            push_ui_log(mut s, "INFO", "Connecting to ${target}...")
         }
         .DisconnectClient => {
-            bshare.session.disconnect_client(rt_mutex)
-            s.cli_connected = false
-            s.cli_link_status = "offline"
-            s.cli_mount_status = "Disconnected"
-            s.drives = bshare.win.list_system_drives()
-            s.steam_dirs = bshare.library.detect_steam_dirs(s.drives)
-            s.free_letters = bshare.library.list_free_letters()
-            ensure_free_letter_defaults(mut s)
-            refresh_games_view(mut s)
-            push_ui_log(mut s, "INFO", "Disconnected from host.")
+            if (s.cli_disconnecting) { return }
+            s.cli_disconnecting = true
+            rt_mutex.with_mutex { rt =>
+                rt.cli_disconnect_req = true
+                rt.cli_disconnecting = true
+            }
+            push_ui_log(mut s, "INFO", "Disconnecting...")
         }
         .ForgetLastHost => {
             let _ = bshare.win.reg_set(bshare.protocol.REG_KEY_BSHARE, "LastHostIp", "")
@@ -1918,7 +1948,7 @@ priv fn on_msg(
         }
         .SetDataDir { val } => s.data_dir = val
         .BrowseDataDir => {
-            let p = bshare.win.pick_folder("Select BShare Data Directory")
+            let p = bshare.win.pick_folder("Select LanHare Data Directory")
             if (!p.is_empty()) { s.data_dir = p }
         }
         .SaveDataDir => {
@@ -1942,7 +1972,7 @@ pub fn main() -> u8 {
     let args = provide { std.sys.Host } { std.os.args() }
     if (args.len() >= 6 && args[0] == "--iscsi-proxy") {
         let port = std.num.parse_u64(args[4]) catch { _ => 3260 }
-        return provide { bshare.platform.WinNative } {
+        return provide { std.tasks.PoolTasks, bshare.platform.WinNative } {
             bshare.proxy.run_proxy(args[1], args[2], args[3], port.to_u16(), args[5])
         }
     }
@@ -1968,6 +1998,9 @@ pub fn main() -> u8 {
                     nbd_bytes.share(),
                     nbd_reqs.share(),
                 )
+            }
+            let cli_sup = fork {
+                bshare.session.client_supervisor_loop(rt_mutex.share())
             }
 
             let win_spec = ui.app.WindowSpec {
@@ -2064,6 +2097,7 @@ pub fn main() -> u8 {
             }
             std.tasks.Task.join_ok(move disc)
             std.tasks.Task.join_ok(move sup)
+            std.tasks.Task.join_ok(move cli_sup)
             rc
         }
         std.sync.Shared.release_mutex(move rt_mutex)

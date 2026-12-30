@@ -81,7 +81,7 @@ pub fn CowState.write_stats(mut st: CowState, force: bool) needs { bshare.platfo
     if (!force && st.last_stats_ms != 0 && now - st.last_stats_ms < 400) { return }
     st.last_stats_ms = now
     let hs = if (st.healthy) { "true" } else { "false" }
-    let json = "{\"read_bytes\":${st.read_bytes_total},\"write_bytes\":${st.write_bytes_total},\"cache_hits\":${st.cache_hits},\"cache_misses\":${st.cache_misses},\"cow_bytes\":${st.cow_next_offset},\"cow_sectors\":${st.cow_map.len()},\"disk_bytes\":${st.disk_bytes},\"reconnects\":${st.reconnects},\"healthy\":${hs},\"updated_ms\":${now}}"
+    let json = "{\"host_ip\":\"${bshare.protocol.json_escape(st.host_ip)}\",\"read_bytes\":${st.read_bytes_total},\"write_bytes\":${st.write_bytes_total},\"cache_hits\":${st.cache_hits},\"cache_misses\":${st.cache_misses},\"cow_bytes\":${st.cow_next_offset},\"cow_sectors\":${st.cow_map.len()},\"disk_bytes\":${st.disk_bytes},\"reconnects\":${st.reconnects},\"healthy\":${hs},\"updated_ms\":${now}}"
     let p = bshare.win.join_win(st.overlay_dir, "proxy_stats.json")
     let _ = bshare.win.write_file_text(p, json)
 }
@@ -534,13 +534,21 @@ priv fn ConnCtx.send_data_in_and_good(mut c: ConnCtx, itt: u32, edtl: u32, data:
     true
 }
 
-priv fn serve_iscsi_conn(sock: u64, listen_port: u16, stop_ev: u64, mut st: CowState) needs { bshare.platform.WinNative } {
+priv fn serve_iscsi_conn(
+    sock: u64,
+    listen_port: u16,
+    stop_ev: u64,
+    move st_mutex: std.sync.Shared<std.sync.Mutex<CowState>>,
+) needs { bshare.platform.WinNative } {
     defer {
         let _ = bshare.platform.WinNative.tcp_shutdown(sock)
         let _ = bshare.platform.WinNative.tcp_close(sock)
+        std.sync.Shared.release_mutex(move st_mutex)
     }
     let _ = bshare.platform.WinNative.tcp_tune(sock, 1, 2_097_152)
     let c = ConnCtx { sock, stop_ev, listen_port }
+    let target_iqn = ""
+    st_mutex.with_mutex { st => target_iqn = st.target_iqn.clone() }
 
     loop {
         let .Some(pdu) = recv_pdu(sock, stop_ev) else { break }
@@ -564,7 +572,7 @@ priv fn serve_iscsi_conn(sock: u64, listen_port: u16, stop_ev: u64, mut st: CowS
                 let kv = kvs[i]
                 if (kv.key == "SessionType" && bshare.protocol.equals_ci(kv.val, "Discovery")) {
                     c.is_discovery = true
-                } else if (kv.key == "TargetName" && !bshare.protocol.equals_ci(kv.val, st.target_iqn)) {
+                } else if (kv.key == "TargetName" && !bshare.protocol.equals_ci(kv.val, target_iqn)) {
                     scls = 0x02
                     sdet = 0x03
                 } else if (kv.key == "AuthMethod") {
@@ -615,7 +623,9 @@ priv fn serve_iscsi_conn(sock: u64, listen_port: u16, stop_ev: u64, mut st: CowS
             let entering = scls == 0 && transit && nsg == 3
             if (entering) {
                 c.full_feature = true
-                if (!c.is_discovery) { let _ = st.ensure_connected() }
+                if (!c.is_discovery) {
+                    st_mutex.with_mutex { st => let _ = st.ensure_connected() }
+                }
             }
             let rbhs = Vec.filled<u8>(48, 0)
             rbhs[0] = bshare.iscsi.OP_LOGIN_RESP
@@ -659,7 +669,7 @@ priv fn serve_iscsi_conn(sock: u64, listen_port: u16, stop_ev: u64, mut st: CowS
             let resp = std.bytes.Bytes.new()
             for i in 0..kvs.len() {
                 if (kvs[i].key == "SendTargets") {
-                    bshare.iscsi.append_kv(mut resp, "TargetName", st.target_iqn)
+                    bshare.iscsi.append_kv(mut resp, "TargetName", target_iqn)
                     bshare.iscsi.append_kv(mut resp, "TargetAddress", "127.0.0.1:${listen_port},1")
                 }
             }
@@ -707,7 +717,11 @@ priv fn serve_iscsi_conn(sock: u64, listen_port: u16, stop_ev: u64, mut st: CowS
         }
 
         if (scsi_op == 0x00) { // TEST UNIT READY
-            if (st.disk_bytes < 512 && !st.ensure_connected()) {
+            let ready = false
+            st_mutex.with_mutex { st =>
+                ready = st.disk_bytes >= 512 || st.ensure_connected()
+            }
+            if (!ready) {
                 if (!c.send_check_cond(itt, edtl, 0x02, 0x04, 0x01)) { break }
             } else {
                 if (!c.send_scsi_resp(itt, edtl, 0, 0x00, [])) { break }
@@ -753,11 +767,15 @@ priv fn serve_iscsi_conn(sock: u64, listen_port: u16, stop_ev: u64, mut st: CowS
             bshare.iscsi.wr_be32(mut rl.items.slice_mut(0, 16), 0, 8)
             if (!c.send_data_in_and_good(itt, edtl, rl)) { break }
         } else if (scsi_op == 0x25) { // READ CAPACITY (10)
-            let _ = st.ensure_connected()
-            if (st.disk_bytes < 512) {
+            let dsz: u64 = 0
+            st_mutex.with_mutex { st =>
+                let _ = st.ensure_connected()
+                dsz = st.disk_bytes
+            }
+            if (dsz < 512) {
                 if (!c.send_check_cond(itt, edtl, 0x02, 0x04, 0x01)) { break }
             } else {
-                let last_lba = (st.disk_bytes / 512) - 1
+                let last_lba = (dsz / 512) - 1
                 let rc = Vec.filled<u8>(8, 0)
                 let rs = rc.items.slice_mut(0, 8)
                 bshare.iscsi.wr_be32(mut rs, 0, if (last_lba >= 0xFFFF_FFFF) { 0xFFFF_FFFF } else { last_lba.to_u32() })
@@ -765,11 +783,15 @@ priv fn serve_iscsi_conn(sock: u64, listen_port: u16, stop_ev: u64, mut st: CowS
                 if (!c.send_data_in_and_good(itt, edtl, rc)) { break }
             }
         } else if (scsi_op == 0x9E && (cdb[1] & 0x1F) == 0x10) { // READ CAPACITY (16)
-            let _ = st.ensure_connected()
-            if (st.disk_bytes < 512) {
+            let dsz: u64 = 0
+            st_mutex.with_mutex { st =>
+                let _ = st.ensure_connected()
+                dsz = st.disk_bytes
+            }
+            if (dsz < 512) {
                 if (!c.send_check_cond(itt, edtl, 0x02, 0x04, 0x01)) { break }
             } else {
-                let last_lba = (st.disk_bytes / 512) - 1
+                let last_lba = (dsz / 512) - 1
                 let rc = Vec.filled<u8>(32, 0)
                 let rs = rc.items.slice_mut(0, 32)
                 bshare.iscsi.wr_be64(mut rs, 0, last_lba)
@@ -794,12 +816,16 @@ priv fn serve_iscsi_conn(sock: u64, listen_port: u16, stop_ev: u64, mut st: CowS
             if (!c.send_data_in_and_good(itt, edtl, ms)) { break }
         } else if (scsi_op == 0x08 || scsi_op == 0x28 || scsi_op == 0x88) { // READ (6/10/16)
             let .Some(rng) = bshare.iscsi.decode_rw_cdb(cdb) else { break }
-            let total_blocks = st.disk_bytes / 512
+            let dsz: u64 = 0
+            st_mutex.with_mutex { st => dsz = st.disk_bytes }
+            let total_blocks = dsz / 512
             if (rng.lba + rng.count.to_u64() > total_blocks) {
                 if (!c.send_check_cond(itt, edtl, 0x05, 0x21, 0x00)) { break }
                 continue
             }
-            match st.read_sectors(rng.lba, rng.count) {
+            let rbuf: Option<Vec<u8>> = .None
+            st_mutex.with_mutex { st => rbuf = st.read_sectors(rng.lba, rng.count) }
+            match rbuf {
                 .Some(buf) => {
                     if (!c.send_data_in_and_good(itt, edtl, buf)) { break }
                 }
@@ -854,10 +880,10 @@ priv fn serve_iscsi_conn(sock: u64, listen_port: u16, stop_ev: u64, mut st: CowS
                 }
             }
             if (!ok_w) { break }
-            st.write_sectors(rng.lba, rng.count, wbuf)
+            st_mutex.with_mutex { st => st.write_sectors(rng.lba, rng.count, wbuf) }
             if (!c.send_scsi_resp(itt, edtl, total_bytes.to_u32(), 0x00, [])) { break }
         } else if (scsi_op == 0x35 || scsi_op == 0x91) { // SYNCHRONIZE CACHE (10/16)
-            st.flush()
+            st_mutex.with_mutex { st => st.flush() }
             if (!c.send_scsi_resp(itt, edtl, 0, 0x00, [])) { break }
         } else if (scsi_op == 0x1B || scsi_op == 0x1E || scsi_op == 0x2F) {
             if (!c.send_scsi_resp(itt, edtl, 0, 0x00, [])) { break }
@@ -865,7 +891,15 @@ priv fn serve_iscsi_conn(sock: u64, listen_port: u16, stop_ev: u64, mut st: CowS
             if (!c.send_check_cond(itt, edtl, 0x05, 0x20, 0x00)) { break }
         }
     }
-    st.write_stats(true)
+    st_mutex.with_mutex { st => st.write_stats(true) }
+}
+
+priv fn warm_proxy_conn(move st_mutex: std.sync.Shared<std.sync.Mutex<CowState>>) needs { bshare.platform.WinNative } {
+    defer std.sync.Shared.release_mutex(move st_mutex)
+    st_mutex.with_mutex { s =>
+        let _ = s.ensure_connected()
+        s.write_stats(true)
+    }
 }
 
 /// Detached loopback iSCSI Copy-on-Write proxy entrypoint (`--iscsi-proxy`).
@@ -875,16 +909,15 @@ pub fn run_proxy(
     target_iqn: str,
     listen_port: u16,
     stop_event_name: str,
-) -> u8 needs { bshare.platform.WinNative } {
+) -> u8 needs { bshare.platform.WinNative, std.tasks.Tasks } {
     let _ = bshare.platform.WinNative.net_init()
     let stop_ev = bshare.platform.WinNative.create_event(std.bytes.of_str(stop_event_name))
     let .Ok(st) = CowState.open(host_ip, overlay_dir, target_iqn) else {
         if (stop_ev != 0) { let _ = bshare.platform.WinNative.close_event(stop_ev) }
         return 2
     }
-    let _ = st.ensure_connected()
-    st.write_stats(true)
 
+    // Bind 127.0.0.1:<port> FIRST so the parent never times out waiting during a slow NBD handshake.
     let port = if (listen_port == 0) { bshare.protocol.ISCSI_PORT } else { listen_port }
     let lsock = bshare.platform.WinNative.tcp_listen(port, 1) // loopback only (127.0.0.1)
     if (lsock == 0) {
@@ -893,22 +926,39 @@ pub fn run_proxy(
         return 4
     }
 
+    st.write_stats(true)
+    let st_mutex = std.sync.Shared.new_mutex(move st)
+
     let ip_buf = Vec.filled<u8>(64, 0)
     let ip_len = Vec.filled<u32>(1, 0)
-    loop {
-        if (stop_ev != 0 && bshare.platform.WinNative.event_is_signaled(stop_ev) != 0) { break }
-        let cs = bshare.platform.WinNative.tcp_accept(
-            lsock,
-            mut ip_buf.items.slice_mut(0, 64),
-            mut ip_len.items.slice_mut(0, 1),
-        )
-        if (cs != 0) {
-            serve_iscsi_conn(cs, port, stop_ev, mut st)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Kick off initial NBD handshake in parallel so port 3260 accepts immediately
+        let wt = fork {
+            warm_proxy_conn(st_mutex.share())
         }
+        tasks.push_linear(move wt)
+
+        loop {
+            if (stop_ev != 0 && bshare.platform.WinNative.event_is_signaled(stop_ev) != 0) { break }
+            let cs = bshare.platform.WinNative.tcp_accept(
+                lsock,
+                mut ip_buf.items.slice_mut(0, 64),
+                mut ip_len.items.slice_mut(0, 1),
+            )
+            if (cs != 0) {
+                let t = fork {
+                    serve_iscsi_conn(cs, port, stop_ev, st_mutex.share())
+                }
+                tasks.push_linear(move t)
+            }
+        }
+        let _ = bshare.platform.WinNative.tcp_close(lsock)
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
     }
 
-    let _ = bshare.platform.WinNative.tcp_close(lsock)
-    st.close()
+    st_mutex.with_mutex { s => s.close() }
+    std.sync.Shared.release_mutex(move st_mutex)
     if (stop_ev != 0) { let _ = bshare.platform.WinNative.close_event(stop_ev) }
     0
 }

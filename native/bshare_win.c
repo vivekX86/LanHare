@@ -1247,15 +1247,11 @@ int32_t bsw_file_read_at(uint64_t handle, uint64_t offset, uint8_t *buf, size_t 
     if (!ov.hEvent) return -1;
 
     DWORD got = 0;
-    BOOL ok = ReadFile(h, buf, (DWORD)len, NULL, &ov);
+    BOOL ok = ReadFile(h, buf, (DWORD)len, &got, &ov);
     DWORD err = GetLastError();
-    if (!ok) {
-        if (err == ERROR_IO_PENDING) {
-            ok = GetOverlappedResult(h, &ov, &got, TRUE);
-            err = GetLastError();
-        }
-    } else {
-        GetOverlappedResult(h, &ov, &got, FALSE);
+    if (!ok && err == ERROR_IO_PENDING) {
+        ok = GetOverlappedResult(h, &ov, &got, TRUE);
+        err = GetLastError();
     }
     CloseHandle(ov.hEvent);
     if (!ok && err == ERROR_HANDLE_EOF) {
@@ -1680,7 +1676,7 @@ int32_t bsw_run_ps_hidden(const uint8_t *script, size_t script_len, int32_t elev
     CloseHandle(hf);
 
     int32_t rc = -1;
-    if (elevated) {
+    if (elevated && !is_elevated_token()) {
         wchar_t params[MAX_PATH + 80];
         swprintf(params, MAX_PATH + 80, L"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%ls\"", path);
         SHELLEXECUTEINFOW sei;
@@ -1692,8 +1688,8 @@ int32_t bsw_run_ps_hidden(const uint8_t *script, size_t script_len, int32_t elev
         sei.lpParameters = params;
         sei.nShow = SW_HIDE;
         if (ShellExecuteExW(&sei) && sei.hProcess) {
-            WaitForSingleObject(sei.hProcess, 60000);
-            DWORD ec = 0;
+            WaitForSingleObject(sei.hProcess, 120000);
+            DWORD ec = 1;
             GetExitCodeProcess(sei.hProcess, &ec);
             CloseHandle(sei.hProcess);
             rc = (ec == 0) ? 0 : -1;
@@ -1703,7 +1699,11 @@ int32_t bsw_run_ps_hidden(const uint8_t *script, size_t script_len, int32_t elev
         swprintf(cmd, MAX_PATH + 120, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%ls\"", path);
         DWORD ec = 1;
         int n = run_hidden_capture(cmd, out, out_len, &ec);
-        rc = (n >= 0) ? (int32_t)n : -1;
+        if (elevated) {
+            rc = (ec == 0) ? 0 : -1;
+        } else {
+            rc = (n >= 0) ? (int32_t)n : -1;
+        }
     }
     DeleteFileW(path);
     return rc;

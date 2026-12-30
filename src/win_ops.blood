@@ -144,6 +144,67 @@ pub fn get_user_data_dir() -> str needs { bshare.platform.WinNative } {
     if (!s.is_empty()) { trim_trailing_sep(s) } else { get_data_dir() }
 }
 
+/// Returns the configured/default data dir if writable by the current token, otherwise `%LOCALAPPDATA%\LanHare`.
+pub fn get_writable_data_dir() -> str needs { bshare.platform.WinNative } {
+    let primary = get_data_dir()
+    let _ = mkdir_all(primary)
+    let probe = join_win(primary, ".lanhare_wprobe")
+    if (write_file_text(probe, "1")) {
+        let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(probe))
+        return primary
+    }
+    let user_dir = get_user_data_dir()
+    let _ = mkdir_all(user_dir)
+    user_dir
+}
+
+pub fn reg_get_dword(subkey: str, name: str) -> u32 needs { bshare.platform.WinNative } {
+    let v = Vec.filled<u32>(1, 0)
+    let rc = bshare.platform.WinNative.reg_read_dword(
+        std.bytes.of_str(subkey),
+        std.bytes.of_str(name),
+        mut v.items.slice_mut(0, 1),
+    )
+    if (rc == 0) { v[0] } else { 0 }
+}
+
+pub fn reg_set_dword(subkey: str, name: str, val: u32) -> bool needs { bshare.platform.WinNative } {
+    bshare.platform.WinNative.reg_write_dword(
+        std.bytes.of_str(subkey),
+        std.bytes.of_str(name),
+        val,
+    ) == 0
+}
+
+pub fn hide_drive_letter(letter: str) needs { bshare.platform.WinNative } {
+    if (letter.is_empty()) { return }
+    let up = bshare.protocol.ascii_upper(letter[0..1].clone())
+    let ch = up.byte(0)
+    if (ch < 'A' || ch > 'Z') { return }
+    let bit: u32 = 1 << (ch - 'A').to_u32()
+    let exp_key = "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer"
+    let cur = reg_get_dword(exp_key, "NoDrives")
+    let ours = reg_get_dword(bshare.protocol.REG_KEY_BSHARE, "HiddenDrivesMask")
+    let _ = reg_set_dword(exp_key, "NoDrives", cur | bit)
+    let _ = reg_set_dword(bshare.protocol.REG_KEY_BSHARE, "HiddenDrivesMask", ours | bit)
+    let _ = bshare.platform.WinNative.notify_assoc_changed()
+}
+
+pub fn unhide_lanhare_drives() needs { bshare.platform.WinNative } {
+    let ours = reg_get_dword(bshare.protocol.REG_KEY_BSHARE, "HiddenDrivesMask")
+    if (ours == 0) { return }
+    let exp_key = "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer"
+    let cur = reg_get_dword(exp_key, "NoDrives")
+    let next = cur & (0xFFFF_FFFF ^ ours)
+    if (next == 0) {
+        let _ = bshare.platform.WinNative.reg_delete_val(std.bytes.of_str(exp_key), std.bytes.of_str("NoDrives"))
+    } else {
+        let _ = reg_set_dword(exp_key, "NoDrives", next)
+    }
+    let _ = bshare.platform.WinNative.reg_delete_val(std.bytes.of_str(bshare.protocol.REG_KEY_BSHARE), std.bytes.of_str("HiddenDrivesMask"))
+    let _ = bshare.platform.WinNative.notify_assoc_changed()
+}
+
 pub fn set_data_dir(raw_path: str) -> bool needs { bshare.platform.WinNative } {
     let clean = trim_trailing_sep(raw_path.trim())
     if (clean.is_empty()) { return false }

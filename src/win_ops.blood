@@ -47,6 +47,26 @@ pub fn list_adapters() -> Vec<AdapterInfo> needs { bshare.platform.WinNative } {
     move out
 }
 
+/// Returns a stable network fingerprint (`<adapter>|<network_ip>|<mask>`) for the active adapter
+/// sharing `target_ip`'s IPv4 subnet, or `""` if none matches. Using network ID rather than exact
+/// DHCP host IP tolerates lease renewals while still detecting a switch to a different Wi-Fi/subnet.
+pub fn net_sig_for_ip(adapters: [AdapterInfo], target_ip: str) -> str {
+    let clean = bshare.protocol.strip_port(target_ip).trim()
+    if (clean.is_empty()) { return "" }
+    if (clean == "127.0.0.1" || clean == "localhost") { return "loopback" }
+    let .Some(t_u32) = bshare.protocol.parse_ipv4_u32(clean) else { return "" }
+    for i in 0..adapters.len() {
+        let a = adapters[i]
+        let .Some(ip_u32) = bshare.protocol.parse_ipv4_u32(a.ip) else { continue }
+        let .Some(mk_u32) = bshare.protocol.parse_ipv4_u32(a.mask) else { continue }
+        if ((ip_u32 & mk_u32) == (t_u32 & mk_u32)) {
+            let net_str = bshare.protocol.format_ipv4_u32(ip_u32 & mk_u32)
+            return "${a.name}|${net_str}|${a.mask}"
+        }
+    }
+    ""
+}
+
 pub struct DriveInfo {
     pub letter: str
     pub root: str
@@ -377,14 +397,14 @@ pub struct HttpsReply {
 
 pub fn https_request(host: str, method: str, path: str, body: str) -> HttpsReply needs { bshare.platform.WinNative } {
     let status_arr = Vec.filled<u32>(1, 0)
-    let resp_buf = Vec.filled<u8>(65_536, 0)
+    let resp_buf = Vec.filled<u8>(524_288, 0)
     let n = bshare.platform.WinNative.https_req(
         std.bytes.of_str(host),
         std.bytes.of_str(method),
         std.bytes.of_str(path),
         std.bytes.of_str(body),
         mut status_arr.items.slice_mut(0, 1),
-        mut resp_buf.items.slice_mut(0, 65_536),
+        mut resp_buf.items.slice_mut(0, 524_288),
     )
     if (n < 0) {
         return HttpsReply { status: status_arr[0], body: "", ok: false }
@@ -396,43 +416,19 @@ pub fn https_request(host: str, method: str, path: str, body: str) -> HttpsReply
     }
 }
 
-/// Creates a single-use burn-after-reading invite code on pwpush.com (v2 then v1 fallback).
-pub fn pwpush_create(ip: str, expire_seconds: u64) -> Option<str> needs { bshare.platform.WinNative } {
-    let esc = bshare.protocol.json_escape(ip)
-    let v2_body = "{\"push\":{\"payload\":\"${esc}\",\"expire_after_views\":1,\"expire_after_duration\":${expire_seconds},\"retrieval_step\":false}}"
-    let r2 = https_request("pwpush.com", "POST", "/api/v2/pushes", v2_body)
-    if (r2.ok && r2.status >= 200 && r2.status < 300) {
-        let cur = std.json.Cursor.new(std.bytes.of_str(r2.body))
-        let tok = try { cur.field("url_token")?.as_str()? } catch { _ => "" }
-        if (!tok.is_empty()) { return .Some(tok) }
+pub fn https_get_bytes(host: str, path: str) -> Vec<u8> needs { bshare.platform.WinNative } {
+    let status_arr = Vec.filled<u32>(1, 0)
+    let resp_buf = Vec.filled<u8>(1_048_576, 0)
+    let n = bshare.platform.WinNative.https_get_bytes(
+        std.bytes.of_str(host),
+        std.bytes.of_str(path),
+        mut status_arr.items.slice_mut(0, 1),
+        mut resp_buf.items.slice_mut(0, 1_048_576),
+    )
+    if (n <= 0 || status_arr[0] < 200 || status_arr[0] >= 300) {
+        return []
     }
-    let v1_body = "{\"password\":{\"payload\":\"${esc}\",\"expire_after_views\":1,\"expire_after_days\":1,\"retrieval_step\":false}}"
-    let r1 = https_request("pwpush.com", "POST", "/p.json", v1_body)
-    if (r1.ok && r1.status >= 200 && r1.status < 300) {
-        let cur = std.json.Cursor.new(std.bytes.of_str(r1.body))
-        let tok = try { cur.field("url_token")?.as_str()? } catch { _ => "" }
-        if (!tok.is_empty()) { return .Some(tok) }
-    }
-    .None
-}
-
-/// Resolves (and consumes) a pwpush.com invite code back to the host IP.
-pub fn pwpush_fetch(code: str) -> Option<str> needs { bshare.platform.WinNative } {
-    let clean = code.trim()
-    if (clean.is_empty()) { return .None }
-    let r2 = https_request("pwpush.com", "GET", "/api/v2/pushes/${clean}", "")
-    if (r2.ok && r2.status >= 200 && r2.status < 300) {
-        let cur = std.json.Cursor.new(std.bytes.of_str(r2.body))
-        let p = try { cur.field("payload")?.as_str()? } catch { _ => "" }
-        if (!p.is_empty()) { return .Some(p) }
-    }
-    let r1 = https_request("pwpush.com", "GET", "/p/${clean}.json", "")
-    if (r1.ok && r1.status >= 200 && r1.status < 300) {
-        let cur = std.json.Cursor.new(std.bytes.of_str(r1.body))
-        let p = try { cur.field("payload")?.as_str()? } catch { _ => "" }
-        if (!p.is_empty()) { return .Some(p) }
-    }
-    .None
+    resp_buf.slice(0, n.to_u64())
 }
 
 pub fn pick_free_drive_letter(preferred: str) -> str needs { bshare.platform.WinNative } {
@@ -511,12 +507,6 @@ pub fn recv_line(sock: u64, timeout_ms: i32) -> Option<str> needs { bshare.platf
 }
 
 pub fn recv_exact(sock: u64, mut dst: [u8], timeout_ms: i32) -> bool needs { bshare.platform.WinNative } {
-    let pos: u64 = 0
-    let end = dst.len()
-    while (pos < end) {
-        let r = bshare.platform.WinNative.tcp_recv(sock, mut dst[pos..end], timeout_ms)
-        if (r <= 0) { return false }
-        pos += r.to_u64()
-    }
-    true
+    if (dst.is_empty()) { return true }
+    bshare.platform.WinNative.tcp_recv_exact(sock, mut dst, timeout_ms) == dst.len().to_i32()
 }

@@ -6,11 +6,13 @@ pub struct CowState {
     pub overlay_dir: str
     pub target_iqn: str
     pub nbd_sock: u64 = 0
+    pub nbd_client: u64 = 0
     pub disk_bytes: u64 = 0
     pub h_cow_data: u64 = 0
     pub h_cow_index: u64 = 0
     pub cow_next_offset: u64 = 0
     pub cow_map: Map<u64, u64> = Map.new()
+    pub cow_dirty_chunks: Map<u64, u32> = Map.new()
     pub cache_order: Vec<u64> = []
     pub cache_data: Map<u64, Vec<u8>> = Map.new()
     pub max_cache_chunks: u64 = 2048 // 128 MB RAM cache (2048 * 64 KB chunks)
@@ -19,6 +21,16 @@ pub struct CowState {
     pub cache_hits: u64 = 0
     pub cache_misses: u64 = 0
     pub reconnects: u64 = 0
+    pub fg_reqs: u64 = 0
+    pub fg_small_reqs: u64 = 0
+    pub fg_bytes_requested: u64 = 0
+    pub fg_miss_bytes: u64 = 0
+    pub pf_bytes_fetched: u64 = 0
+    pub pf_hits: u64 = 0
+    pub pf_wasted_evicts: u64 = 0
+    pub fg_wait_ms_total: u64 = 0
+    pub fg_wait_ms_max: u64 = 0
+    pub pf_dropped_seek: u64 = 0
     pub healthy: bool = false
     pub next_handle: u64 = 1
     pub last_stats_ms: u64 = 0
@@ -30,6 +42,12 @@ pub fn CowState.open(host_ip: str, overlay_dir: str, target_iqn: str) -> Result<
     let _ = bshare.win.mkdir_all(overlay_dir)
     let data_p = bshare.win.join_win(overlay_dir, "cow_data.bin")
     let idx_p = bshare.win.join_win(overlay_dir, "cow_index.bin")
+    let cached_sz = load_disk_meta(overlay_dir)
+    // Drop orphaned CoW files from older versions or mismatched shares (prevents corrupting LBA 2048 exFAT boot)
+    if (cached_sz == 0) {
+        let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(data_p))
+        let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(idx_p))
+    }
     let h_data = bshare.platform.WinNative.open_file_rw(std.bytes.of_str(data_p), 0)
     let h_idx = bshare.platform.WinNative.open_file_rw(std.bytes.of_str(idx_p), 0)
     if (h_data == 0 || h_idx == 0) {
@@ -41,6 +59,7 @@ pub fn CowState.open(host_ip: str, overlay_dir: str, target_iqn: str) -> Result<
     let data_sz = bshare.platform.WinNative.file_size(h_data)
     let idx_sz = bshare.platform.WinNative.file_size(h_idx)
     let cow_map: Map<u64, u64> = Map.new()
+    let cow_dirty_chunks: Map<u64, u32> = Map.new()
     let rec_buf = Vec.filled<u8>(16, 0)
     let off: u64 = 0
     while (off + 16 <= idx_sz) {
@@ -49,12 +68,12 @@ pub fn CowState.open(host_ip: str, overlay_dir: str, target_iqn: str) -> Result<
         if (bshare.iscsi.decode_cow_idx_rec(rec_buf) is .Some(rec)) {
             if (rec.offset + 512 <= data_sz) {
                 cow_map.insert(rec.lba, rec.offset)
+                cow_dirty_chunks.insert(rec.lba / bshare.iscsi.CACHE_CHUNK_SECTORS, 1)
             }
         }
         off += 16
     }
 
-    let cached_sz = load_disk_meta(overlay_dir)
     .Ok(CowState {
         host_ip: host_ip.clone(),
         overlay_dir: overlay_dir.clone(),
@@ -64,6 +83,7 @@ pub fn CowState.open(host_ip: str, overlay_dir: str, target_iqn: str) -> Result<
         h_cow_index: h_idx,
         cow_next_offset: data_sz,
         cow_map: move cow_map,
+        cow_dirty_chunks: move cow_dirty_chunks,
     })
 }
 
@@ -78,17 +98,65 @@ priv fn save_disk_meta(overlay_dir: str, sz: u64) needs { bshare.platform.WinNat
     let _ = bshare.win.write_file_text(p, "${sz}")
 }
 
+priv fn CowState.ensure_nbd_client(mut st: CowState) -> u64 needs { bshare.platform.WinNative } {
+    if (st.nbd_client != 0) { return st.nbd_client }
+    let cli = bshare.platform.WinNative.nbd_client_create(
+        std.bytes.of_str(st.host_ip),
+        bshare.protocol.NBD_PORT,
+        st.stop_ev,
+        st.disk_bytes,
+    )
+    st.nbd_client = cli
+    cli
+}
+
+priv fn CowState.sync_nbd_stats(mut st: CowState) needs { bshare.platform.WinNative } {
+    if (st.nbd_client == 0) { return }
+    let sbuf = Vec.filled<u64>(17, 0)
+    if (bshare.platform.WinNative.nbd_client_stats(st.nbd_client, mut sbuf.items.slice_mut(0, 17)) != 1) {
+        return
+    }
+    let old_sz = st.disk_bytes
+    if (sbuf[6] != 0) {
+        st.reset_cow_local()
+    }
+    st.disk_bytes = sbuf[0]
+    st.read_bytes_total = sbuf[1]
+    st.cache_hits = sbuf[2]
+    st.cache_misses = sbuf[3]
+    st.reconnects = sbuf[4]
+    st.healthy = sbuf[5] != 0
+    st.fg_reqs = sbuf[7]
+    st.fg_small_reqs = sbuf[8]
+    st.fg_bytes_requested = sbuf[9]
+    st.fg_miss_bytes = sbuf[10]
+    st.pf_bytes_fetched = sbuf[11]
+    st.pf_hits = sbuf[12]
+    st.pf_wasted_evicts = sbuf[13]
+    st.fg_wait_ms_total = sbuf[14]
+    st.fg_wait_ms_max = sbuf[15]
+    st.pf_dropped_seek = sbuf[16]
+    if (st.disk_bytes >= 512 && st.disk_bytes != old_sz) {
+        save_disk_meta(st.overlay_dir, st.disk_bytes)
+    }
+}
+
 pub fn CowState.write_stats(mut st: CowState, force: bool) needs { bshare.platform.WinNative } {
     let now = bshare.win.now_ms()
     if (!force && st.last_stats_ms != 0 && now - st.last_stats_ms < 400) { return }
+    st.sync_nbd_stats()
     st.last_stats_ms = now
     let hs = if (st.healthy) { "true" } else { "false" }
-    let json = "{\"host_ip\":\"${bshare.protocol.json_escape(st.host_ip)}\",\"read_bytes\":${st.read_bytes_total},\"write_bytes\":${st.write_bytes_total},\"cache_hits\":${st.cache_hits},\"cache_misses\":${st.cache_misses},\"cow_bytes\":${st.cow_next_offset},\"cow_sectors\":${st.cow_map.len()},\"disk_bytes\":${st.disk_bytes},\"reconnects\":${st.reconnects},\"healthy\":${hs},\"updated_ms\":${now}}"
+    let json = "{\"host_ip\":\"${bshare.protocol.json_escape(st.host_ip)}\",\"read_bytes\":${st.read_bytes_total},\"write_bytes\":${st.write_bytes_total},\"cache_hits\":${st.cache_hits},\"cache_misses\":${st.cache_misses},\"cow_bytes\":${st.cow_next_offset},\"cow_sectors\":${st.cow_map.len()},\"disk_bytes\":${st.disk_bytes},\"reconnects\":${st.reconnects},\"fg_reqs\":${st.fg_reqs},\"fg_small_reqs\":${st.fg_small_reqs},\"fg_bytes_requested\":${st.fg_bytes_requested},\"fg_miss_bytes\":${st.fg_miss_bytes},\"pf_bytes_fetched\":${st.pf_bytes_fetched},\"pf_hits\":${st.pf_hits},\"pf_wasted_evicts\":${st.pf_wasted_evicts},\"fg_wait_ms_total\":${st.fg_wait_ms_total},\"fg_wait_ms_max\":${st.fg_wait_ms_max},\"pf_dropped_seek\":${st.pf_dropped_seek},\"healthy\":${hs},\"updated_ms\":${now}}"
     let p = bshare.win.join_win(st.overlay_dir, "proxy_stats.json")
     let _ = bshare.win.write_file_text(p, json)
 }
 
 pub fn CowState.close(mut st: CowState) needs { bshare.platform.WinNative } {
+    if (st.nbd_client != 0) {
+        bshare.platform.WinNative.nbd_client_close(st.nbd_client)
+        st.nbd_client = 0
+    }
     if (st.nbd_sock != 0) {
         let _ = bshare.platform.WinNative.tcp_shutdown(st.nbd_sock)
         let _ = bshare.platform.WinNative.tcp_close(st.nbd_sock)
@@ -126,143 +194,36 @@ pub fn CowState.ensure_connected(mut st: CowState) -> bool needs { bshare.platfo
         return true
     }
 
-    if (st.nbd_sock != 0 && st.disk_bytes >= 512) { return true }
-    // Circuit breaker: fail fast for 1.5s after a failed connect so Windows msiscsi/Explorer never hangs
-    let now_cb = bshare.win.now_ms()
-    if (st.last_fail_ms != 0 && now_cb - st.last_fail_ms < 1500) {
+    let cli = st.ensure_nbd_client()
+    if (cli == 0) {
         st.healthy = false
-        return false
-    }
-
-    let s = bshare.platform.WinNative.tcp_connect(std.bytes.of_str(st.host_ip), bshare.protocol.NBD_PORT, 1500)
-    if (s == 0) {
-        st.healthy = false
-        st.last_fail_ms = bshare.win.now_ms()
         st.write_stats(true)
         return false
     }
-    let _ = bshare.platform.WinNative.tcp_tune(s, 1, 2_097_152)
-
-    // Fixed newstyle handshake
-    let greet = Vec.filled<u8>(18, 0)
-    if (!bshare.win.recv_exact(s, mut greet.items.slice_mut(0, 18), 3000)) {
-        let _ = bshare.platform.WinNative.tcp_close(s)
-        st.healthy = false
-        st.last_fail_ms = bshare.win.now_ms()
+    let sz_out = Vec.filled<u64>(1, 0)
+    let ok = bshare.platform.WinNative.nbd_client_ensure_connected(cli, mut sz_out.items.slice_mut(0, 1)) == 1
+    st.sync_nbd_stats()
+    if (!ok) {
         st.write_stats(true)
-        return false
     }
-    let opt_magic = bshare.nbd.rd_be64(greet, 8)
-    let gflags = bshare.nbd.rd_be16(greet, 16)
-    if (greet[0] != 'N' || greet[1] != 'B' || greet[2] != 'D' || opt_magic != bshare.nbd.OPT_MAGIC) {
-        let _ = bshare.platform.WinNative.tcp_close(s)
-        st.healthy = false
-        st.last_fail_ms = bshare.win.now_ms()
-        st.write_stats(true)
-        return false
-    }
+    ok
+}
 
-    let cflags: u32 = 1 | if ((gflags & 2) != 0) { 2 } else { 0 }
-    let cf_buf = std.bytes.Bytes.with_capacity(4)
-    cf_buf.push_u32_be(cflags)
-    if (bshare.platform.WinNative.tcp_send(s, cf_buf.view_of()) != 4) {
-        let _ = bshare.platform.WinNative.tcp_close(s)
-        st.healthy = false
-        st.last_fail_ms = bshare.win.now_ms()
-        st.write_stats(true)
-        return false
-    }
-
-    // NBD_OPT_GO with export name "lanhare"
-    let exp_name = std.bytes.of_str("lanhare")
-    let oreq = std.bytes.Bytes.with_capacity(32)
-    oreq.push_u64_be(bshare.nbd.OPT_MAGIC)
-    oreq.push_u32_be(bshare.nbd.OPT_GO)
-    oreq.push_u32_be((4 + exp_name.len() + 2).to_u32())
-    oreq.push_u32_be(exp_name.len().to_u32())
-    oreq.push_bytes(exp_name)
-    oreq.push_u16_be(0)
-    let oreq_raw = oreq.view_of()
-    if (bshare.platform.WinNative.tcp_send(s, oreq_raw) != oreq_raw.len().to_i32()) {
-        let _ = bshare.platform.WinNative.tcp_close(s)
-        st.healthy = false
-        st.last_fail_ms = bshare.win.now_ms()
-        st.write_stats(true)
-        return false
-    }
-
-    let exported_sz: u64 = 0
-    let done = false
-    let orpl = Vec.filled<u8>(20, 0)
-    while (!done) {
-        if (!bshare.win.recv_exact(s, mut orpl.items.slice_mut(0, 20), 3000)) {
-            let _ = bshare.platform.WinNative.tcp_close(s)
-            st.healthy = false
-            st.last_fail_ms = bshare.win.now_ms()
-            st.write_stats(true)
-            return false
-        }
-        let rmag = bshare.nbd.rd_be64(orpl, 0)
-        let rtype = bshare.nbd.rd_be32(orpl, 12)
-        let dsz = bshare.nbd.rd_be32(orpl, 16)
-        if (rmag != bshare.nbd.REP_MAGIC || dsz > 65_536) {
-            let _ = bshare.platform.WinNative.tcp_close(s)
-            st.healthy = false
-            st.last_fail_ms = bshare.win.now_ms()
-            st.write_stats(true)
-            return false
-        }
-        let rdata = Vec.filled<u8>(dsz.to_u64(), 0)
-        if (dsz > 0 && !bshare.win.recv_exact(s, mut rdata.items.slice_mut(0, dsz.to_u64()), 3000)) {
-            let _ = bshare.platform.WinNative.tcp_close(s)
-            st.healthy = false
-            st.last_fail_ms = bshare.win.now_ms()
-            st.write_stats(true)
-            return false
-        }
-        if (rtype == bshare.nbd.REP_INFO && dsz >= 12) {
-            let itype = bshare.nbd.rd_be16(rdata, 0)
-            if (itype == 0) {
-                exported_sz = bshare.nbd.rd_be64(rdata, 2)
-            }
-        } else if (rtype == bshare.nbd.REP_ACK) {
-            done = true
-        } else if ((rtype & 0x8000_0000) != 0) {
-            let _ = bshare.platform.WinNative.tcp_close(s)
-            st.healthy = false
-            st.last_fail_ms = bshare.win.now_ms()
-            st.write_stats(true)
-            return false
-        }
-    }
-
-    if (exported_sz < 512) {
-        let _ = bshare.platform.WinNative.tcp_close(s)
-        st.healthy = false
-        st.last_fail_ms = bshare.win.now_ms()
-        st.write_stats(true)
-        return false
-    }
-
-    if (st.disk_bytes != 0 && st.disk_bytes != exported_sz) {
-        st.reset_cow_and_cache()
-    }
-    st.disk_bytes = exported_sz
-    save_disk_meta(st.overlay_dir, exported_sz)
-    st.nbd_sock = s
-    st.healthy = true
-    st.last_fail_ms = 0
-    st.reconnects += 1
-    true
+priv fn CowState.reset_cow_local(mut st: CowState) needs { bshare.platform.WinNative } {
+    st.cow_map = Map.new()
+    st.cow_dirty_chunks = Map.new()
+    st.cow_next_offset = 0
+    let _ = bshare.platform.WinNative.file_truncate(st.h_cow_data, 0)
+    let _ = bshare.platform.WinNative.file_truncate(st.h_cow_index, 0)
 }
 
 pub fn CowState.reset_cow_and_cache(mut st: CowState) needs { bshare.platform.WinNative } {
-    st.cow_map = Map.new()
-    st.cow_next_offset = 0
+    st.reset_cow_local()
     st.cache_order = []
     st.cache_data = Map.new()
-    let _ = bshare.platform.WinNative.file_truncate(st.h_cow_data, 0)
-    let _ = bshare.platform.WinNative.file_truncate(st.h_cow_index, 0)
+    if (st.nbd_client != 0) {
+        bshare.platform.WinNative.nbd_client_reset_cache(st.nbd_client)
+    }
 }
 
 priv fn CowState.fetch_range(mut st: CowState, start_chunk: u64, chunk_count: u64) -> Option<Vec<u8>> needs { bshare.platform.WinNative } {
@@ -364,6 +325,14 @@ priv fn CowState.cache_put(mut st: CowState, chunk_idx: u64, move data: Vec<u8>)
     st.cache_data.insert(chunk_idx, move data)
 }
 
+priv fn CowState.has_dirty_chunk(st: CowState, c0: u64, c1: u64) -> bool {
+    if (st.cow_dirty_chunks.is_empty()) { return false }
+    for ci in c0..=c1 {
+        if (st.cow_dirty_chunks.contains(ci)) { return true }
+    }
+    false
+}
+
 pub fn CowState.read_sectors(mut st: CowState, start_lba: u64, count: u32) -> Option<Vec<u8>> needs { bshare.platform.WinNative } {
     let total_bytes = count.to_u64() * 512
     let out = Vec.filled<u8>(total_bytes, 0)
@@ -373,8 +342,47 @@ pub fn CowState.read_sectors(mut st: CowState, start_lba: u64, count: u32) -> Op
     let chunk_bytes: u64 = chunk_secs * 512
     let c0 = start_lba / chunk_secs
     let c1 = (start_lba + count.to_u64() - 1) / chunk_secs
+    let any_dirty = st.has_dirty_chunk(c0, c1)
 
-    // Coalesce contiguous missing chunks into batches of up to 8 (512 KB) for fewer NBD round-trips
+    if (!is_http_target(st.host_ip)) {
+        let cli = st.ensure_nbd_client()
+        if (cli == 0) { return .None }
+        if (!any_dirty) {
+            if (bshare.platform.WinNative.nbd_client_read(cli, start_lba, count, mut out.items.slice_mut(0, total_bytes)) != 1) {
+                st.write_stats(true)
+                return .None
+            }
+            st.write_stats(false)
+            return .Some(move out)
+        }
+        // Check whether every sector in range is satisfied locally by CoW (avoids hitting offline host)
+        let all_cow = true
+        for i in 0..count.to_u64() {
+            if (!st.cow_map.contains(start_lba + i)) {
+                all_cow = false
+                break
+            }
+        }
+        if (!all_cow) {
+            if (bshare.platform.WinNative.nbd_client_read(cli, start_lba, count, mut out.items.slice_mut(0, total_bytes)) != 1) {
+                st.write_stats(true)
+                return .None
+            }
+        }
+        let sec_buf = Vec.filled<u8>(512, 0)
+        for i in 0..count.to_u64() {
+            let lba = start_lba + i
+            if (st.cow_map.lookup(lba) is .Some(cow_off)) {
+                if (bshare.platform.WinNative.file_read_at(st.h_cow_data, cow_off, mut sec_buf.items.slice_mut(0, 512)) == 512) {
+                    bshare.platform.WinNative.copy_bytes(mut out.items.slice_mut(0, total_bytes), i * 512, sec_buf, 0, 512)
+                }
+            }
+        }
+        st.write_stats(false)
+        return .Some(move out)
+    }
+
+    // Coalesce contiguous missing chunks into batches of up to 8 (512 KB) for HTTP range targets
     let c = c0
     while (c <= c1) {
         if (!st.cache_data.contains(c)) {
@@ -409,20 +417,22 @@ pub fn CowState.read_sectors(mut st: CowState, start_lba: u64, count: u32) -> Op
             let src_off = (ov_start - chunk_lba_start) * 512
             let copy_n = (ov_end - ov_start) * 512
             let avail = if (src_off < cv.len()) { std.num.min(copy_n, cv.len() - src_off) } else { 0 }
-            for i in 0..avail {
-                out[dst_off + i] = cv[src_off + i]
+            if (avail > 0) {
+                let src_sl = cv[src_off..(src_off + avail)]
+                bshare.platform.WinNative.copy_bytes(mut out.items.slice_mut(0, total_bytes), dst_off, src_sl, 0, avail)
             }
         }
     }
 
-    // Apply local CoW overlays on top of read sectors
-    let sec_buf = Vec.filled<u8>(512, 0)
-    for i in 0..count.to_u64() {
-        let lba = start_lba + i
-        if (st.cow_map.lookup(lba) is .Some(cow_off)) {
-            if (bshare.platform.WinNative.file_read_at(st.h_cow_data, cow_off, mut sec_buf.items.slice_mut(0, 512)) == 512) {
-                let base = i * 512
-                for k in 0..512 { out[base + k] = sec_buf[k] }
+    // Apply local CoW overlays only when at least one chunk in range is dirty
+    if (any_dirty) {
+        let sec_buf = Vec.filled<u8>(512, 0)
+        for i in 0..count.to_u64() {
+            let lba = start_lba + i
+            if (st.cow_map.lookup(lba) is .Some(cow_off)) {
+                if (bshare.platform.WinNative.file_read_at(st.h_cow_data, cow_off, mut sec_buf.items.slice_mut(0, 512)) == 512) {
+                    bshare.platform.WinNative.copy_bytes(mut out.items.slice_mut(0, total_bytes), i * 512, sec_buf, 0, 512)
+                }
             }
         }
     }
@@ -440,6 +450,7 @@ pub fn CowState.write_sectors(mut st: CowState, start_lba: u64, count: u32, src:
                 let n = st.cow_next_offset
                 st.cow_next_offset += 512
                 st.cow_map.insert(lba, n)
+                st.cow_dirty_chunks.insert(lba / bshare.iscsi.CACHE_CHUNK_SECTORS, 1)
                 n
             }
         }
@@ -499,8 +510,7 @@ priv fn recv_pdu(sock: u64, stop_ev: u64) -> Option<IscsiPdu> needs { bshare.pla
 }
 
 priv fn send_pdu(sock: u64, bhs: [u8], data: [u8]) -> bool needs { bshare.platform.WinNative } {
-    let pkt = bshare.iscsi.build_pdu(bhs, data)
-    bshare.platform.WinNative.tcp_send(sock, pkt) == pkt.len().to_i32()
+    bshare.platform.WinNative.send_iscsi_pdu(sock, bhs, data) == 1
 }
 
 struct ConnCtx {
@@ -553,6 +563,202 @@ priv fn ConnCtx.send_scsi_resp(mut c: ConnCtx, itt: u32, edtl: u32, sent: u32, s
     send_pdu(c.sock, bhs, [])
 }
 
+struct IscsiTxState {
+    sock: u64
+    stat_sn: u32 = 0
+    exp_cmd_sn: u32 = 0
+    max_seg: u32 = 8192
+    dead: bool = false
+}
+
+@derive(Copy)
+struct IscsiReadJob {
+    itt: u32
+    edtl: u32
+    lba: u64
+    count: u32
+}
+
+struct IscsiReadQueue {
+    jobs: Vec<IscsiReadJob> = []
+    head: u64 = 0
+    inflight: u64 = 0
+    closing: bool = false
+}
+
+priv fn IscsiReadQueue.push(mut q: IscsiReadQueue, job: IscsiReadJob) {
+    q.jobs.push(job)
+    q.inflight += 1
+}
+
+priv fn IscsiReadQueue.pop(mut q: IscsiReadQueue) -> Option<IscsiReadJob> {
+    if (q.head >= q.jobs.len()) {
+        q.jobs.clear()
+        q.head = 0
+        return .None
+    }
+    let j = q.jobs[q.head]
+    q.head += 1
+    if (q.head >= 64 && q.head * 2 >= q.jobs.len()) {
+        let kept: Vec<IscsiReadJob> = []
+        for i in q.head..q.jobs.len() { kept.push(q.jobs[i]) }
+        q.jobs = move kept
+        q.head = 0
+    }
+    .Some(j)
+}
+
+priv fn tx_send_check_cond(tx_mtx: std.sync.Shared<std.sync.Mutex<IscsiTxState>>, itt: u32, edtl: u32, skey: u8, asc: u8, ascq: u8) -> bool needs { bshare.platform.WinNative } {
+    let sense = Vec.filled<u8>(18, 0)
+    sense[0] = 0x70
+    sense[2] = skey
+    sense[7] = 10
+    sense[12] = asc
+    sense[13] = ascq
+    let data = std.bytes.Bytes.with_capacity(20)
+    data.push_u16_be(18)
+    data.push_bytes(sense)
+    let raw = data.view_of()
+    let bhs = Vec.filled<u8>(48, 0)
+    bhs[0] = bshare.iscsi.OP_SCSI_RESP
+    bhs[1] = 0x80 | if (edtl > 0) { 0x02 } else { 0x00 }
+    bhs[3] = 0x02
+    let ok = false
+    tx_mtx.with_mutex { t =>
+        if (!t.dead) {
+            let s = bhs.items.slice_mut(0, 48)
+            bshare.iscsi.wr_be32(mut s, 16, itt)
+            bshare.iscsi.wr_be32(mut s, 24, t.stat_sn)
+            t.stat_sn += 1
+            bshare.iscsi.wr_be32(mut s, 28, t.exp_cmd_sn)
+            bshare.iscsi.wr_be32(mut s, 32, t.exp_cmd_sn + 64)
+            if (edtl > 0) { bshare.iscsi.wr_be32(mut s, 44, edtl) }
+            ok = send_pdu(t.sock, bhs, raw)
+            if (!ok) {
+                t.dead = true
+                let _ = bshare.platform.WinNative.tcp_shutdown(t.sock)
+            }
+        }
+    }
+    ok
+}
+
+priv fn tx_send_data_in_and_good(tx_mtx: std.sync.Shared<std.sync.Mutex<IscsiTxState>>, itt: u32, edtl: u32, data: [u8]) -> bool needs { bshare.platform.WinNative } {
+    let ok = false
+    tx_mtx.with_mutex { t =>
+        if (!t.dead) {
+            let stat_sn = t.stat_sn
+            t.stat_sn += 1
+            ok = bshare.platform.WinNative.send_iscsi_data_in_and_good(
+                t.sock,
+                itt,
+                edtl,
+                stat_sn,
+                t.exp_cmd_sn,
+                t.exp_cmd_sn + 64,
+                t.max_seg,
+                data,
+            ) == 1
+            if (!ok) {
+                t.dead = true
+                let _ = bshare.platform.WinNative.tcp_shutdown(t.sock)
+            }
+        }
+    }
+    ok
+}
+
+priv fn wait_iscsi_reads_idle(q_mtx: std.sync.Shared<std.sync.Mutex<IscsiReadQueue>>, stop_ev: u64) needs { bshare.platform.WinNative } {
+    loop {
+        if (stop_ev != 0 && bshare.platform.WinNative.event_is_signaled(stop_ev) != 0) { break }
+        let busy = false
+        let closed = false
+        q_mtx.with_mutex { q =>
+            busy = q.inflight > 0
+            closed = q.closing
+        }
+        if (!busy || closed) { break }
+        bshare.platform.WinNative.sleep_ms(1)
+    }
+}
+
+priv fn iscsi_read_worker(
+    work_sem: u64,
+    stop_ev: u64,
+    move q_mtx: std.sync.Shared<std.sync.Mutex<IscsiReadQueue>>,
+    move tx_mtx: std.sync.Shared<std.sync.Mutex<IscsiTxState>>,
+    move st_mutex: std.sync.Shared<std.sync.Mutex<CowState>>,
+) needs { bshare.platform.WinNative } {
+    defer {
+        std.sync.Shared.release_mutex(move q_mtx)
+        std.sync.Shared.release_mutex(move tx_mtx)
+        std.sync.Shared.release_mutex(move st_mutex)
+    }
+    let chunk_secs = bshare.iscsi.CACHE_CHUNK_SECTORS
+    loop {
+        let _w = bshare.platform.WinNative.sem_wait(work_sem, 200)
+        let job_opt: Option<IscsiReadJob> = .None
+        let should_exit = false
+        q_mtx.with_mutex { q =>
+            job_opt = q.pop()
+            if (job_opt is .None && (q.closing || (stop_ev != 0 && bshare.platform.WinNative.event_is_signaled(stop_ev) != 0))) {
+                should_exit = true
+            }
+        }
+        if (should_exit) { break }
+        let .Some(job) = job_opt else { continue }
+
+        let dsz: u64 = 0
+        let fast_cli: u64 = 0
+        let any_dirty = false
+        let use_http = false
+        st_mutex.with_mutex { st =>
+            dsz = st.disk_bytes
+            use_http = is_http_target(st.host_ip)
+            if (!use_http && job.count > 0) {
+                let c0 = job.lba / chunk_secs
+                let c1 = (job.lba + job.count.to_u64() - 1) / chunk_secs
+                any_dirty = st.has_dirty_chunk(c0, c1)
+                if (!any_dirty) {
+                    fast_cli = st.ensure_nbd_client()
+                }
+            }
+        }
+
+        let ok = true
+        let total_blocks = dsz / 512
+        if (job.lba + job.count.to_u64() > total_blocks) {
+            ok = tx_send_check_cond(tx_mtx, job.itt, job.edtl, 0x05, 0x21, 0x00)
+        } else if (fast_cli != 0 && !any_dirty && !use_http) {
+            let total_bytes = job.count.to_u64() * 512
+            let out = Vec.filled<u8>(total_bytes, 0)
+            let ok_r = bshare.platform.WinNative.nbd_client_read(fast_cli, job.lba, job.count, mut out.items.slice_mut(0, total_bytes)) == 1
+            st_mutex.with_mutex { st => st.write_stats(!ok_r) }
+            if (ok_r) {
+                ok = tx_send_data_in_and_good(tx_mtx, job.itt, job.edtl, out)
+            } else {
+                ok = tx_send_check_cond(tx_mtx, job.itt, job.edtl, 0x02, 0x04, 0x01)
+            }
+        } else {
+            let rbuf: Option<Vec<u8>> = .None
+            st_mutex.with_mutex { st => rbuf = st.read_sectors(job.lba, job.count) }
+            match rbuf {
+                .Some(buf) => { ok = tx_send_data_in_and_good(tx_mtx, job.itt, job.edtl, buf) }
+                .None => { ok = tx_send_check_cond(tx_mtx, job.itt, job.edtl, 0x02, 0x04, 0x01) }
+            }
+        }
+
+        q_mtx.with_mutex { q =>
+            if (q.inflight > 0) { q.inflight -= 1 }
+            if (!ok) { q.closing = true }
+        }
+        if (!ok) {
+            bshare.platform.WinNative.sem_post(work_sem, 4)
+            break
+        }
+    }
+}
+
 priv fn ConnCtx.send_check_cond(mut c: ConnCtx, itt: u32, edtl: u32, skey: u8, asc: u8, ascq: u8) -> bool needs { bshare.platform.WinNative } {
     let sense = Vec.filled<u8>(18, 0)
     sense[0] = 0x70
@@ -564,42 +770,18 @@ priv fn ConnCtx.send_check_cond(mut c: ConnCtx, itt: u32, edtl: u32, skey: u8, a
 }
 
 priv fn ConnCtx.send_data_in_and_good(mut c: ConnCtx, itt: u32, edtl: u32, data: [u8]) -> bool needs { bshare.platform.WinNative } {
-    let send_len = if (edtl > 0) { std.num.min(edtl.to_u64(), data.len()) } else { data.len() }
-    let max_seg: u64 = std.num.clamp(c.init_max_recv_dsl.to_u64(), 512, 262_144)
-    let off: u64 = 0
-    let data_sn: u32 = 0
-    while (off < send_len) {
-        let chunk = std.num.min(max_seg, send_len - off)
-        let is_last = (off + chunk) >= send_len
-        let bhs = Vec.filled<u8>(48, 0)
-        bhs[0] = bshare.iscsi.OP_DATA_IN
-        bhs[1] = if (is_last) { 0x81 } else { 0x00 } // F=1 | S=1 on final PDU
-        if (is_last && send_len < edtl.to_u64()) {
-            bhs[1] = bhs[1] | 0x02
-        }
-        bhs[3] = 0x00
-        let s = bhs.items.slice_mut(0, 48)
-        bshare.iscsi.wr_be32(mut s, 16, itt)
-        bshare.iscsi.wr_be32(mut s, 20, 0xFFFF_FFFF)
-        if (is_last) {
-            bshare.iscsi.wr_be32(mut s, 24, c.stat_sn)
-            c.stat_sn += 1
-        }
-        bshare.iscsi.wr_be32(mut s, 28, c.exp_cmd_sn)
-        bshare.iscsi.wr_be32(mut s, 32, c.exp_cmd_sn + 64)
-        bshare.iscsi.wr_be32(mut s, 36, data_sn)
-        data_sn += 1
-        bshare.iscsi.wr_be32(mut s, 40, off.to_u32())
-        if (is_last && send_len < edtl.to_u64()) {
-            bshare.iscsi.wr_be32(mut s, 44, (edtl.to_u64() - send_len).to_u32())
-        }
-        if (!send_pdu(c.sock, bhs, data[off..(off + chunk)])) { return false }
-        off += chunk
-    }
-    if (send_len == 0) {
-        return c.send_scsi_resp(itt, edtl, 0, 0x00, [])
-    }
-    true
+    let stat_sn = c.stat_sn
+    c.stat_sn += 1
+    bshare.platform.WinNative.send_iscsi_data_in_and_good(
+        c.sock,
+        itt,
+        edtl,
+        stat_sn,
+        c.exp_cmd_sn,
+        c.exp_cmd_sn + 64,
+        c.init_max_recv_dsl,
+        data,
+    ) == 1
 }
 
 priv fn serve_iscsi_conn(
@@ -607,7 +789,7 @@ priv fn serve_iscsi_conn(
     listen_port: u16,
     stop_ev: u64,
     move st_mutex: std.sync.Shared<std.sync.Mutex<CowState>>,
-) needs { bshare.platform.WinNative } {
+) needs { bshare.platform.WinNative, std.tasks.Tasks } {
     defer {
         let _ = bshare.platform.WinNative.tcp_shutdown(sock)
         let _ = bshare.platform.WinNative.tcp_close(sock)
@@ -618,379 +800,525 @@ priv fn serve_iscsi_conn(
     let target_iqn = ""
     st_mutex.with_mutex { st => target_iqn = st.target_iqn.clone() }
 
-    loop {
-        let .Some(pdu) = recv_pdu(sock, stop_ev) else { break }
-        let op = pdu.bhs[0] & 0x3F
+    let work_sem = bshare.platform.WinNative.sem_create(0, 4096)
+    if (work_sem == 0) { return }
+    let q_mtx = std.sync.Shared.new_mutex(IscsiReadQueue {})
+    let tx_mtx = std.sync.Shared.new_mutex(IscsiTxState { sock })
+    let pending: Vec<IscsiPdu> = []
 
-        if (!c.full_feature) {
-            if (op != bshare.iscsi.OP_LOGIN_REQ) { break }
-            let flags = pdu.bhs[1]
-            let transit = (flags & 0x80) != 0
-            let csg = (flags >> 2) & 0x03
-            let nsg = flags & 0x03
-            let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
-            let cmd_sn = bshare.iscsi.rd_be32(pdu.bhs, 24)
-            if (c.stat_sn == 0) { c.exp_cmd_sn = cmd_sn }
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _wi in 0..4 {
+            let wt = fork {
+                iscsi_read_worker(work_sem, stop_ev, q_mtx.share(), tx_mtx.share(), st_mutex.share())
+            }
+            workers.push_linear(move wt)
+        }
 
-            let kvs = bshare.iscsi.parse_text_kv(pdu.data)
-            let resp = std.bytes.Bytes.new()
-            let scls: u8 = 0
-            let sdet: u8 = 0
-            for i in 0..kvs.len() {
-                let kv = kvs[i]
-                if (kv.key == "SessionType" && bshare.protocol.equals_ci(kv.val, "Discovery")) {
-                    c.is_discovery = true
-                } else if (kv.key == "TargetName" && !bshare.protocol.equals_ci(kv.val, target_iqn)) {
-                    scls = 0x02
-                    sdet = 0x03
-                } else if (kv.key == "AuthMethod") {
-                    bshare.iscsi.append_kv(mut resp, "AuthMethod", "None")
-                } else if (kv.key == "HeaderDigest") {
-                    bshare.iscsi.append_kv(mut resp, "HeaderDigest", "None")
-                } else if (kv.key == "DataDigest") {
-                    bshare.iscsi.append_kv(mut resp, "DataDigest", "None")
-                } else if (kv.key == "MaxRecvDataSegmentLength") {
-                    let v = std.num.parse_u64(kv.val) catch { _ => 8192 }
-                    if (v >= 512) {
-                        c.init_max_recv_dsl = std.num.min(v, 16_777_216).to_u32()
+        loop {
+            let closed = false
+            q_mtx.with_mutex { q => closed = q.closing }
+            if (closed) { break }
+            let pdu_opt: Option<IscsiPdu> = .None
+            if (!pending.is_empty()) {
+                let first = IscsiPdu {
+                    bhs: pending[0].bhs.clone(),
+                    data: pending[0].data.clone(),
+                }
+                let rest: Vec<IscsiPdu> = []
+                for pi in 1..pending.len() {
+                    rest.push(IscsiPdu {
+                        bhs: pending[pi].bhs.clone(),
+                        data: pending[pi].data.clone(),
+                    })
+                }
+                pending = move rest
+                pdu_opt = .Some(move first)
+            } else {
+                pdu_opt = recv_pdu(sock, stop_ev)
+            }
+            let .Some(pdu) = pdu_opt else { break }
+            let op = pdu.bhs[0] & 0x3F
+
+            if (!c.full_feature) {
+                if (op != bshare.iscsi.OP_LOGIN_REQ) { break }
+                let flags = pdu.bhs[1]
+                let transit = (flags & 0x80) != 0
+                let csg = (flags >> 2) & 0x03
+                let nsg = flags & 0x03
+                let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
+                let cmd_sn = bshare.iscsi.rd_be32(pdu.bhs, 24)
+                if (c.stat_sn == 0) { c.exp_cmd_sn = cmd_sn }
+
+                let kvs = bshare.iscsi.parse_text_kv(pdu.data)
+                let resp = std.bytes.Bytes.new()
+                let scls: u8 = 0
+                let sdet: u8 = 0
+                for i in 0..kvs.len() {
+                    let kv = kvs[i]
+                    if (kv.key == "SessionType" && bshare.protocol.equals_ci(kv.val, "Discovery")) {
+                        c.is_discovery = true
+                    } else if (kv.key == "TargetName" && !bshare.protocol.equals_ci(kv.val, target_iqn)) {
+                        scls = 0x02
+                        sdet = 0x03
+                    } else if (kv.key == "AuthMethod") {
+                        bshare.iscsi.append_kv(mut resp, "AuthMethod", "None")
+                    } else if (kv.key == "HeaderDigest") {
+                        bshare.iscsi.append_kv(mut resp, "HeaderDigest", "None")
+                    } else if (kv.key == "DataDigest") {
+                        bshare.iscsi.append_kv(mut resp, "DataDigest", "None")
+                    } else if (kv.key == "MaxRecvDataSegmentLength") {
+                        let v = std.num.parse_u64(kv.val) catch { _ => 8192 }
+                        if (v >= 512) {
+                            c.init_max_recv_dsl = std.num.min(v, 16_777_216).to_u32()
+                        }
+                        bshare.iscsi.append_kv(mut resp, "MaxRecvDataSegmentLength", "262144")
+                    } else if (kv.key == "DefaultTime2Wait") {
+                        bshare.iscsi.append_kv(mut resp, "DefaultTime2Wait", "2")
+                    } else if (kv.key == "DefaultTime2Retain") {
+                        bshare.iscsi.append_kv(mut resp, "DefaultTime2Retain", "0")
+                    } else if (kv.key == "ErrorRecoveryLevel") {
+                        bshare.iscsi.append_kv(mut resp, "ErrorRecoveryLevel", "0")
+                    } else if (kv.key == "InitialR2T") {
+                        bshare.iscsi.append_kv(mut resp, "InitialR2T", "Yes")
+                    } else if (kv.key == "ImmediateData") {
+                        bshare.iscsi.append_kv(mut resp, "ImmediateData", "Yes")
+                    } else if (kv.key == "MaxBurstLength") {
+                        let v = std.num.parse_u64(kv.val) catch { _ => 262_144 }
+                        let clamped = std.num.clamp(v, 4096, 1_048_576).to_u32()
+                        c.max_burst_len = clamped
+                        bshare.iscsi.append_kv(mut resp, "MaxBurstLength", "${clamped}")
+                    } else if (kv.key == "FirstBurstLength") {
+                        let v = std.num.parse_u64(kv.val) catch { _ => 262_144 }
+                        let clamped = std.num.clamp(v, 4096, 262_144)
+                        bshare.iscsi.append_kv(mut resp, "FirstBurstLength", "${clamped}")
+                    } else if (kv.key == "MaxOutstandingR2T") {
+                        bshare.iscsi.append_kv(mut resp, "MaxOutstandingR2T", "1")
+                    } else if (kv.key == "DataPDUInOrder") {
+                        bshare.iscsi.append_kv(mut resp, "DataPDUInOrder", "Yes")
+                    } else if (kv.key == "DataSequenceInOrder") {
+                        bshare.iscsi.append_kv(mut resp, "DataSequenceInOrder", "Yes")
+                    } else if (kv.key == "MaxConnections") {
+                        bshare.iscsi.append_kv(mut resp, "MaxConnections", "1")
+                    } else if (kv.key == "IFMarker") {
+                        bshare.iscsi.append_kv(mut resp, "IFMarker", "No")
+                    } else if (kv.key == "OFMarker") {
+                        bshare.iscsi.append_kv(mut resp, "OFMarker", "No")
+                    } else if (kv.key == "IFMarkInt") {
+                        bshare.iscsi.append_kv(mut resp, "IFMarkInt", "Irrelevant")
+                    } else if (kv.key == "OFMarkInt") {
+                        bshare.iscsi.append_kv(mut resp, "OFMarkInt", "Irrelevant")
                     }
-                    bshare.iscsi.append_kv(mut resp, "MaxRecvDataSegmentLength", "262144")
-                } else if (kv.key == "DefaultTime2Wait") {
-                    bshare.iscsi.append_kv(mut resp, "DefaultTime2Wait", "2")
-                } else if (kv.key == "DefaultTime2Retain") {
-                    bshare.iscsi.append_kv(mut resp, "DefaultTime2Retain", "0")
-                } else if (kv.key == "ErrorRecoveryLevel") {
-                    bshare.iscsi.append_kv(mut resp, "ErrorRecoveryLevel", "0")
-                } else if (kv.key == "InitialR2T") {
-                    bshare.iscsi.append_kv(mut resp, "InitialR2T", "Yes")
-                } else if (kv.key == "ImmediateData") {
-                    bshare.iscsi.append_kv(mut resp, "ImmediateData", "Yes")
-                } else if (kv.key == "MaxBurstLength") {
-                    let v = std.num.parse_u64(kv.val) catch { _ => 262_144 }
-                    let clamped = std.num.clamp(v, 4096, 1_048_576).to_u32()
-                    c.max_burst_len = clamped
-                    bshare.iscsi.append_kv(mut resp, "MaxBurstLength", "${clamped}")
-                } else if (kv.key == "FirstBurstLength") {
-                    let v = std.num.parse_u64(kv.val) catch { _ => 262_144 }
-                    let clamped = std.num.clamp(v, 4096, 262_144)
-                    bshare.iscsi.append_kv(mut resp, "FirstBurstLength", "${clamped}")
-                } else if (kv.key == "MaxOutstandingR2T") {
-                    bshare.iscsi.append_kv(mut resp, "MaxOutstandingR2T", "1")
-                } else if (kv.key == "DataPDUInOrder") {
-                    bshare.iscsi.append_kv(mut resp, "DataPDUInOrder", "Yes")
-                } else if (kv.key == "DataSequenceInOrder") {
-                    bshare.iscsi.append_kv(mut resp, "DataSequenceInOrder", "Yes")
-                } else if (kv.key == "MaxConnections") {
-                    bshare.iscsi.append_kv(mut resp, "MaxConnections", "1")
-                } else if (kv.key == "IFMarker") {
-                    bshare.iscsi.append_kv(mut resp, "IFMarker", "No")
-                } else if (kv.key == "OFMarker") {
-                    bshare.iscsi.append_kv(mut resp, "OFMarker", "No")
-                } else if (kv.key == "IFMarkInt") {
-                    bshare.iscsi.append_kv(mut resp, "IFMarkInt", "Irrelevant")
-                } else if (kv.key == "OFMarkInt") {
-                    bshare.iscsi.append_kv(mut resp, "OFMarkInt", "Irrelevant")
                 }
-            }
-            if (scls == 0 && !c.tpgt_sent && !c.is_discovery) {
-                bshare.iscsi.append_kv(mut resp, "TargetPortalGroupTag", "1")
-                c.tpgt_sent = true
-            }
-            let entering = scls == 0 && transit && nsg == 3
-            if (entering) {
-                c.full_feature = true
-                if (!c.is_discovery) {
-                    st_mutex.with_mutex { st => let _ = st.ensure_connected() }
+                if (scls == 0 && !c.tpgt_sent && !c.is_discovery) {
+                    bshare.iscsi.append_kv(mut resp, "TargetPortalGroupTag", "1")
+                    c.tpgt_sent = true
                 }
-            }
-            let rbhs = Vec.filled<u8>(48, 0)
-            rbhs[0] = bshare.iscsi.OP_LOGIN_RESP
-            rbhs[1] = (if (transit) { 0x80 } else { 0x00 }) | ((csg & 3) << 2) | (nsg & 3)
-            for i in 8..14 { rbhs[i] = pdu.bhs[i] }
-            let rs = rbhs.items.slice_mut(0, 48)
-            bshare.iscsi.wr_be16(mut rs, 14, if (entering) { c.tsih } else { 0 })
-            bshare.iscsi.wr_be32(mut rs, 16, itt)
-            bshare.iscsi.wr_be32(mut rs, 24, c.stat_sn)
-            c.stat_sn += 1
-            bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
-            bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + if (entering) { 64 } else { 0 })
-            rbhs[36] = scls
-            rbhs[37] = sdet
-            if (!send_pdu(sock, rbhs, resp.view_of())) { break }
-            continue
-        }
-
-        if (op == bshare.iscsi.OP_NOP_OUT) {
-            c.advance_sn(pdu.bhs)
-            let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
-            if (itt == 0xFFFF_FFFF) { continue }
-            let rbhs = Vec.filled<u8>(48, 0)
-            rbhs[0] = bshare.iscsi.OP_NOP_IN
-            rbhs[1] = 0x80
-            for i in 8..16 { rbhs[i] = pdu.bhs[i] }
-            let rs = rbhs.items.slice_mut(0, 48)
-            bshare.iscsi.wr_be32(mut rs, 16, itt)
-            bshare.iscsi.wr_be32(mut rs, 20, 0xFFFF_FFFF)
-            bshare.iscsi.wr_be32(mut rs, 24, c.stat_sn)
-            c.stat_sn += 1
-            bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
-            bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + 64)
-            if (!send_pdu(sock, rbhs, pdu.data)) { break }
-            continue
-        }
-
-        if (op == bshare.iscsi.OP_TEXT_REQ) {
-            c.advance_sn(pdu.bhs)
-            let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
-            let kvs = bshare.iscsi.parse_text_kv(pdu.data)
-            let resp = std.bytes.Bytes.new()
-            for i in 0..kvs.len() {
-                if (kvs[i].key == "SendTargets") {
-                    bshare.iscsi.append_kv(mut resp, "TargetName", target_iqn)
-                    bshare.iscsi.append_kv(mut resp, "TargetAddress", "127.0.0.1:${listen_port},1")
+                let entering = scls == 0 && transit && nsg == 3
+                if (entering) {
+                    c.full_feature = true
+                    tx_mtx.with_mutex { t =>
+                        t.max_seg = c.init_max_recv_dsl
+                        t.exp_cmd_sn = c.exp_cmd_sn
+                    }
+                    if (!c.is_discovery) {
+                        st_mutex.with_mutex { st => let _ = st.ensure_connected() }
+                    }
                 }
-            }
-            let rbhs = Vec.filled<u8>(48, 0)
-            rbhs[0] = bshare.iscsi.OP_TEXT_RESP
-            rbhs[1] = 0x80
-            let rs = rbhs.items.slice_mut(0, 48)
-            bshare.iscsi.wr_be32(mut rs, 16, itt)
-            bshare.iscsi.wr_be32(mut rs, 20, 0xFFFF_FFFF)
-            bshare.iscsi.wr_be32(mut rs, 24, c.stat_sn)
-            c.stat_sn += 1
-            bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
-            bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + 64)
-            if (!send_pdu(sock, rbhs, resp.view_of())) { break }
-            continue
-        }
-
-        if (op == bshare.iscsi.OP_LOGOUT_REQ) {
-            c.advance_sn(pdu.bhs)
-            let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
-            let rbhs = Vec.filled<u8>(48, 0)
-            rbhs[0] = bshare.iscsi.OP_LOGOUT_RESP
-            rbhs[1] = 0x80
-            let rs = rbhs.items.slice_mut(0, 48)
-            bshare.iscsi.wr_be32(mut rs, 16, itt)
-            bshare.iscsi.wr_be32(mut rs, 24, c.stat_sn)
-            c.stat_sn += 1
-            bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
-            bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + 64)
-            let _ = send_pdu(sock, rbhs, [])
-            break
-        }
-
-        if (op != bshare.iscsi.OP_SCSI_CMD) { break }
-        c.advance_sn(pdu.bhs)
-        let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
-        let edtl = bshare.iscsi.rd_be32(pdu.bhs, 20)
-        let lun = bshare.iscsi.rd_be64(pdu.bhs, 8)
-        let cdb = pdu.bhs[32..48]
-        let scsi_op = cdb[0]
-
-        if (lun != 0 && scsi_op != 0x12 && scsi_op != 0xA0 && scsi_op != 0x03) {
-            if (!c.send_check_cond(itt, edtl, 0x05, 0x25, 0x00)) { break }
-            continue
-        }
-
-        if (scsi_op == 0x00) { // TEST UNIT READY
-            let ready = false
-            st_mutex.with_mutex { st =>
-                ready = st.disk_bytes >= 512 || st.ensure_connected()
-            }
-            if (!ready) {
-                if (!c.send_check_cond(itt, edtl, 0x02, 0x04, 0x01)) { break }
-            } else {
-                if (!c.send_scsi_resp(itt, edtl, 0, 0x00, [])) { break }
-            }
-        } else if (scsi_op == 0x03) { // REQUEST SENSE
-            let sense = Vec.filled<u8>(18, 0)
-            sense[0] = 0x70
-            sense[7] = 10
-            if (!c.send_data_in_and_good(itt, edtl, sense)) { break }
-        } else if (scsi_op == 0x12) { // INQUIRY
-            let evpd = (cdb[1] & 0x01) != 0
-            let page = cdb[2]
-            if (!evpd) {
-                let inq = bshare.iscsi.build_inquiry_std(lun == 0)
-                if (!c.send_data_in_and_good(itt, edtl, inq)) { break }
-            } else if (page == 0x00) {
-                let vpd = Vec.filled<u8>(8, 0)
-                vpd[0] = if (lun == 0) { 0x00 } else { 0x7F }
-                vpd[3] = 4
-                vpd[5] = 0x80
-                vpd[6] = 0x83
-                vpd[7] = 0xB0
-                if (!c.send_data_in_and_good(itt, edtl, vpd)) { break }
-            } else if (page == 0x80) {
-                let vpd = Vec.filled<u8>(20, 0)
-                vpd[0] = if (lun == 0) { 0x00 } else { 0x7F }
-                vpd[1] = 0x80
-                vpd[3] = 16
-                let ser = std.bytes.of_str("LANHARE-COW-0001")
-                for i in 0..16 { vpd[4 + i] = ser[i] }
-                if (!c.send_data_in_and_good(itt, edtl, vpd)) { break }
-            } else if (page == 0x83) {
-                let vpd = bshare.iscsi.build_inquiry_vpd83(lun == 0)
-                if (!c.send_data_in_and_good(itt, edtl, vpd)) { break }
-            } else if (page == 0xB0) {
-                let vpd = bshare.iscsi.build_inquiry_vpd_b0(lun == 0)
-                if (!c.send_data_in_and_good(itt, edtl, vpd)) { break }
-            } else {
-                if (!c.send_check_cond(itt, edtl, 0x05, 0x24, 0x00)) { break }
-            }
-        } else if (scsi_op == 0xA0) { // REPORT LUNS
-            let rl = Vec.filled<u8>(16, 0)
-            bshare.iscsi.wr_be32(mut rl.items.slice_mut(0, 16), 0, 8)
-            if (!c.send_data_in_and_good(itt, edtl, rl)) { break }
-        } else if (scsi_op == 0x25) { // READ CAPACITY (10)
-            let dsz: u64 = 0
-            st_mutex.with_mutex { st =>
-                let _ = st.ensure_connected()
-                dsz = st.disk_bytes
-            }
-            if (dsz < 512) {
-                if (!c.send_check_cond(itt, edtl, 0x02, 0x04, 0x01)) { break }
-            } else {
-                let last_lba = (dsz / 512) - 1
-                let rc = Vec.filled<u8>(8, 0)
-                let rs = rc.items.slice_mut(0, 8)
-                bshare.iscsi.wr_be32(mut rs, 0, if (last_lba >= 0xFFFF_FFFF) { 0xFFFF_FFFF } else { last_lba.to_u32() })
-                bshare.iscsi.wr_be32(mut rs, 4, 512)
-                if (!c.send_data_in_and_good(itt, edtl, rc)) { break }
-            }
-        } else if (scsi_op == 0x9E && (cdb[1] & 0x1F) == 0x10) { // READ CAPACITY (16)
-            let dsz: u64 = 0
-            st_mutex.with_mutex { st =>
-                let _ = st.ensure_connected()
-                dsz = st.disk_bytes
-            }
-            if (dsz < 512) {
-                if (!c.send_check_cond(itt, edtl, 0x02, 0x04, 0x01)) { break }
-            } else {
-                let last_lba = (dsz / 512) - 1
-                let rc = Vec.filled<u8>(32, 0)
-                let rs = rc.items.slice_mut(0, 32)
-                bshare.iscsi.wr_be64(mut rs, 0, last_lba)
-                bshare.iscsi.wr_be32(mut rs, 8, 512)
-                if (!c.send_data_in_and_good(itt, edtl, rc)) { break }
-            }
-        } else if (scsi_op == 0x1A || scsi_op == 0x5A) { // MODE SENSE (6/10)
-            let pc = cdb[2] & 0x3F
-            let inc_cache = pc == 0x08 || pc == 0x3F
-            let ms = if (scsi_op == 0x1A) {
-                let b = Vec.filled<u8>(if (inc_cache) { 24 } else { 4 }, 0)
-                b[0] = (b.len() - 1).to_u8()
-                if (inc_cache) { b[4] = 0x08; b[5] = 0x12; b[6] = 0x04 }
-                move b
-            } else {
-                let b = Vec.filled<u8>(if (inc_cache) { 28 } else { 8 }, 0)
-                let blen = b.len()
-                bshare.iscsi.wr_be16(mut b.items.slice_mut(0, blen), 0, (blen - 2).to_u16())
-                if (inc_cache) { b[8] = 0x08; b[9] = 0x12; b[10] = 0x04 }
-                move b
-            }
-            if (!c.send_data_in_and_good(itt, edtl, ms)) { break }
-        } else if (scsi_op == 0x08 || scsi_op == 0x28 || scsi_op == 0x88) { // READ (6/10/16)
-            let .Some(rng) = bshare.iscsi.decode_rw_cdb(cdb) else { break }
-            let dsz: u64 = 0
-            st_mutex.with_mutex { st => dsz = st.disk_bytes }
-            let total_blocks = dsz / 512
-            if (rng.lba + rng.count.to_u64() > total_blocks) {
-                if (!c.send_check_cond(itt, edtl, 0x05, 0x21, 0x00)) { break }
+                let rbhs = Vec.filled<u8>(48, 0)
+                rbhs[0] = bshare.iscsi.OP_LOGIN_RESP
+                rbhs[1] = (if (transit) { 0x80 } else { 0x00 }) | ((csg & 3) << 2) | (nsg & 3)
+                for i in 8..14 { rbhs[i] = pdu.bhs[i] }
+                let sent_ok = false
+                tx_mtx.with_mutex { t =>
+                    let rs = rbhs.items.slice_mut(0, 48)
+                    bshare.iscsi.wr_be16(mut rs, 14, if (entering) { c.tsih } else { 0 })
+                    bshare.iscsi.wr_be32(mut rs, 16, itt)
+                    bshare.iscsi.wr_be32(mut rs, 24, t.stat_sn)
+                    t.stat_sn += 1
+                    c.stat_sn = t.stat_sn
+                    bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
+                    bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + if (entering) { 64 } else { 0 })
+                    rbhs[36] = scls
+                    rbhs[37] = sdet
+                    sent_ok = send_pdu(sock, rbhs, resp.view_of())
+                }
+                if (!sent_ok) { break }
                 continue
             }
-            let rbuf: Option<Vec<u8>> = .None
-            st_mutex.with_mutex { st => rbuf = st.read_sectors(rng.lba, rng.count) }
-            match rbuf {
-                .Some(buf) => {
-                    if (!c.send_data_in_and_good(itt, edtl, buf)) { break }
+
+            if (op == bshare.iscsi.OP_NOP_OUT) {
+                c.advance_sn(pdu.bhs)
+                tx_mtx.with_mutex { t => t.exp_cmd_sn = c.exp_cmd_sn }
+                let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
+                if (itt == 0xFFFF_FFFF) { continue }
+                let rbhs = Vec.filled<u8>(48, 0)
+                rbhs[0] = bshare.iscsi.OP_NOP_IN
+                rbhs[1] = 0x80
+                for i in 8..16 { rbhs[i] = pdu.bhs[i] }
+                let sent_ok = false
+                tx_mtx.with_mutex { t =>
+                    let rs = rbhs.items.slice_mut(0, 48)
+                    bshare.iscsi.wr_be32(mut rs, 16, itt)
+                    bshare.iscsi.wr_be32(mut rs, 20, 0xFFFF_FFFF)
+                    bshare.iscsi.wr_be32(mut rs, 24, t.stat_sn)
+                    t.stat_sn += 1
+                    c.stat_sn = t.stat_sn
+                    bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
+                    bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + 64)
+                    sent_ok = send_pdu(sock, rbhs, pdu.data)
                 }
-                .None => {
-                    if (!c.send_check_cond(itt, edtl, 0x02, 0x04, 0x01)) { break }
-                }
-            }
-        } else if (scsi_op == 0x0A || scsi_op == 0x2A || scsi_op == 0x8A) { // WRITE (6/10/16) -> Local CoW only!
-            let .Some(rng) = bshare.iscsi.decode_rw_cdb(cdb) else { break }
-            let dsz: u64 = 0
-            st_mutex.with_mutex { st => dsz = st.disk_bytes }
-            let total_blocks = dsz / 512
-            if (rng.lba + rng.count.to_u64() > total_blocks) {
-                if (!c.send_check_cond(itt, edtl, 0x05, 0x21, 0x00)) { break }
+                if (!sent_ok) { break }
                 continue
             }
-            let total_bytes = rng.count.to_u64() * 512
-            let wbuf = Vec.filled<u8>(total_bytes, 0)
-            let got: u64 = 0
-            if (!pdu.data.is_empty()) {
-                let take = std.num.min(total_bytes, pdu.data.len())
-                for i in 0..take { wbuf[i] = pdu.data[i] }
-                got = take
-            }
-            let ok_w = true
-            let r2t_sn: u32 = 0
-            while (got < total_bytes && ok_w) {
-                let chunk = std.num.min(c.max_burst_len.to_u64(), total_bytes - got)
-                let ttt = c.next_ttt
-                c.next_ttt += 1
-                let r2t = Vec.filled<u8>(48, 0)
-                r2t[0] = bshare.iscsi.OP_R2T
-                r2t[1] = 0x80
-                for i in 8..16 { r2t[i] = pdu.bhs[i] }
-                let rs = r2t.items.slice_mut(0, 48)
-                bshare.iscsi.wr_be32(mut rs, 16, itt)
-                bshare.iscsi.wr_be32(mut rs, 20, ttt)
-                bshare.iscsi.wr_be32(mut rs, 24, c.stat_sn)
-                bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
-                bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + 64)
-                bshare.iscsi.wr_be32(mut rs, 36, r2t_sn)
-                r2t_sn += 1
-                bshare.iscsi.wr_be32(mut rs, 40, got.to_u32())
-                bshare.iscsi.wr_be32(mut rs, 44, chunk.to_u32())
-                if (!send_pdu(sock, r2t, [])) { ok_w = false; break }
 
-                let burst_got: u64 = 0
-                while (burst_got < chunk) {
-                    let .Some(dpdu) = recv_pdu(sock, stop_ev) else { ok_w = false; break }
-                    let dop = dpdu.bhs[0] & 0x3F
-                    if (dop == bshare.iscsi.OP_DATA_OUT) {
-                        let d_off = bshare.iscsi.rd_be32(dpdu.bhs, 40).to_u64()
-                        let dlen = dpdu.data.len()
-                        if (d_off + dlen > total_bytes) { ok_w = false; break }
-                        for i in 0..dlen { wbuf[d_off + i] = dpdu.data[i] }
-                        burst_got += dlen
-                        got = std.num.max(got, d_off + dlen)
-                    } else if (dop == bshare.iscsi.OP_NOP_OUT) {
-                        let nitt = bshare.iscsi.rd_be32(dpdu.bhs, 16)
-                        if (nitt != 0xFFFF_FFFF) {
-                            let nbhs = Vec.filled<u8>(48, 0)
-                            nbhs[0] = bshare.iscsi.OP_NOP_IN
-                            nbhs[1] = 0x80
-                            for i in 8..16 { nbhs[i] = dpdu.bhs[i] }
-                            let nrs = nbhs.items.slice_mut(0, 48)
-                            bshare.iscsi.wr_be32(mut nrs, 16, nitt)
-                            bshare.iscsi.wr_be32(mut nrs, 20, 0xFFFF_FFFF)
-                            bshare.iscsi.wr_be32(mut nrs, 24, c.stat_sn)
-                            c.stat_sn += 1
-                            bshare.iscsi.wr_be32(mut nrs, 28, c.exp_cmd_sn)
-                            bshare.iscsi.wr_be32(mut nrs, 32, c.exp_cmd_sn + 64)
-                            if (!send_pdu(sock, nbhs, dpdu.data)) { ok_w = false; break }
+            if (op == bshare.iscsi.OP_TEXT_REQ) {
+                c.advance_sn(pdu.bhs)
+                tx_mtx.with_mutex { t => t.exp_cmd_sn = c.exp_cmd_sn }
+                let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
+                let kvs = bshare.iscsi.parse_text_kv(pdu.data)
+                let resp = std.bytes.Bytes.new()
+                for i in 0..kvs.len() {
+                    if (kvs[i].key == "SendTargets") {
+                        bshare.iscsi.append_kv(mut resp, "TargetName", target_iqn)
+                        bshare.iscsi.append_kv(mut resp, "TargetAddress", "127.0.0.1:${listen_port},1")
+                    }
+                }
+                let rbhs = Vec.filled<u8>(48, 0)
+                rbhs[0] = bshare.iscsi.OP_TEXT_RESP
+                rbhs[1] = 0x80
+                let sent_ok = false
+                tx_mtx.with_mutex { t =>
+                    let rs = rbhs.items.slice_mut(0, 48)
+                    bshare.iscsi.wr_be32(mut rs, 16, itt)
+                    bshare.iscsi.wr_be32(mut rs, 20, 0xFFFF_FFFF)
+                    bshare.iscsi.wr_be32(mut rs, 24, t.stat_sn)
+                    t.stat_sn += 1
+                    c.stat_sn = t.stat_sn
+                    bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
+                    bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + 64)
+                    sent_ok = send_pdu(sock, rbhs, resp.view_of())
+                }
+                if (!sent_ok) { break }
+                continue
+            }
+
+            if (op == bshare.iscsi.OP_LOGOUT_REQ) {
+                wait_iscsi_reads_idle(q_mtx, stop_ev)
+                c.advance_sn(pdu.bhs)
+                tx_mtx.with_mutex { t => t.exp_cmd_sn = c.exp_cmd_sn }
+                let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
+                let rbhs = Vec.filled<u8>(48, 0)
+                rbhs[0] = bshare.iscsi.OP_LOGOUT_RESP
+                rbhs[1] = 0x80
+                tx_mtx.with_mutex { t =>
+                    let rs = rbhs.items.slice_mut(0, 48)
+                    bshare.iscsi.wr_be32(mut rs, 16, itt)
+                    bshare.iscsi.wr_be32(mut rs, 24, t.stat_sn)
+                    t.stat_sn += 1
+                    c.stat_sn = t.stat_sn
+                    bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
+                    bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + 64)
+                    let _ = send_pdu(sock, rbhs, [])
+                }
+                break
+            }
+
+            if (op != bshare.iscsi.OP_SCSI_CMD) { break }
+            c.advance_sn(pdu.bhs)
+            tx_mtx.with_mutex { t => t.exp_cmd_sn = c.exp_cmd_sn }
+            let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
+            let edtl = bshare.iscsi.rd_be32(pdu.bhs, 20)
+            let lun = bshare.iscsi.rd_be64(pdu.bhs, 8)
+            let cdb = pdu.bhs[32..48]
+            let scsi_op = cdb[0]
+
+            // Dispatch READ (6/10/16) asynchronously to the 4-worker pool for true pipelining
+            if (lun == 0 && (scsi_op == 0x08 || scsi_op == 0x28 || scsi_op == 0x88)) {
+                let .Some(rng) = bshare.iscsi.decode_rw_cdb(cdb) else { break }
+                q_mtx.with_mutex { q =>
+                    q.push(IscsiReadJob { itt, edtl, lba: rng.lba, count: rng.count })
+                }
+                bshare.platform.WinNative.sem_post(work_sem, 1)
+                continue
+            }
+
+            if (lun != 0 && scsi_op != 0x12 && scsi_op != 0xA0 && scsi_op != 0x03) {
+                if (!tx_send_check_cond(tx_mtx, itt, edtl, 0x05, 0x25, 0x00)) { break }
+                continue
+            }
+
+            if (scsi_op == 0x00) { // TEST UNIT READY
+                let ready = false
+                st_mutex.with_mutex { st =>
+                    ready = st.disk_bytes >= 512 || st.ensure_connected()
+                }
+                if (!ready) {
+                    if (!tx_send_check_cond(tx_mtx, itt, edtl, 0x02, 0x04, 0x01)) { break }
+                } else {
+                    let ok = false
+                    tx_mtx.with_mutex { t =>
+                        c.stat_sn = t.stat_sn
+                        ok = c.send_scsi_resp(itt, edtl, 0, 0x00, [])
+                        t.stat_sn = c.stat_sn
+                    }
+                    if (!ok) { break }
+                }
+            } else if (scsi_op == 0x03) { // REQUEST SENSE
+                let sense = Vec.filled<u8>(18, 0)
+                sense[0] = 0x70
+                sense[7] = 10
+                if (!tx_send_data_in_and_good(tx_mtx, itt, edtl, sense)) { break }
+            } else if (scsi_op == 0x12) { // INQUIRY
+                let evpd = (cdb[1] & 0x01) != 0
+                let page = cdb[2]
+                if (!evpd) {
+                    let inq = bshare.iscsi.build_inquiry_std(lun == 0)
+                    if (!tx_send_data_in_and_good(tx_mtx, itt, edtl, inq)) { break }
+                } else if (page == 0x00) {
+                    let vpd = Vec.filled<u8>(8, 0)
+                    vpd[0] = if (lun == 0) { 0x00 } else { 0x7F }
+                    vpd[3] = 4
+                    vpd[5] = 0x80
+                    vpd[6] = 0x83
+                    vpd[7] = 0xB0
+                    if (!tx_send_data_in_and_good(tx_mtx, itt, edtl, vpd)) { break }
+                } else if (page == 0x80) {
+                    let vpd = Vec.filled<u8>(20, 0)
+                    vpd[0] = if (lun == 0) { 0x00 } else { 0x7F }
+                    vpd[1] = 0x80
+                    vpd[3] = 16
+                    let ser = std.bytes.of_str("LANHARE-COW-0001")
+                    for i in 0..16 { vpd[4 + i] = ser[i] }
+                    if (!tx_send_data_in_and_good(tx_mtx, itt, edtl, vpd)) { break }
+                } else if (page == 0x83) {
+                    let vpd = bshare.iscsi.build_inquiry_vpd83(lun == 0)
+                    if (!tx_send_data_in_and_good(tx_mtx, itt, edtl, vpd)) { break }
+                } else if (page == 0xB0) {
+                    let vpd = bshare.iscsi.build_inquiry_vpd_b0(lun == 0)
+                    if (!tx_send_data_in_and_good(tx_mtx, itt, edtl, vpd)) { break }
+                } else {
+                    if (!tx_send_check_cond(tx_mtx, itt, edtl, 0x05, 0x24, 0x00)) { break }
+                }
+            } else if (scsi_op == 0xA0) { // REPORT LUNS
+                let rl = Vec.filled<u8>(16, 0)
+                bshare.iscsi.wr_be32(mut rl.items.slice_mut(0, 16), 0, 8)
+                if (!tx_send_data_in_and_good(tx_mtx, itt, edtl, rl)) { break }
+            } else if (scsi_op == 0x25) { // READ CAPACITY (10)
+                let dsz: u64 = 0
+                st_mutex.with_mutex { st =>
+                    let _ = st.ensure_connected()
+                    dsz = st.disk_bytes
+                }
+                if (dsz < 512) {
+                    if (!tx_send_check_cond(tx_mtx, itt, edtl, 0x02, 0x04, 0x01)) { break }
+                } else {
+                    let last_lba = (dsz / 512) - 1
+                    let rc = Vec.filled<u8>(8, 0)
+                    let rs = rc.items.slice_mut(0, 8)
+                    bshare.iscsi.wr_be32(mut rs, 0, if (last_lba >= 0xFFFF_FFFF) { 0xFFFF_FFFF } else { last_lba.to_u32() })
+                    bshare.iscsi.wr_be32(mut rs, 4, 512)
+                    if (!tx_send_data_in_and_good(tx_mtx, itt, edtl, rc)) { break }
+                }
+            } else if (scsi_op == 0x9E && (cdb[1] & 0x1F) == 0x10) { // READ CAPACITY (16)
+                let dsz: u64 = 0
+                st_mutex.with_mutex { st =>
+                    let _ = st.ensure_connected()
+                    dsz = st.disk_bytes
+                }
+                if (dsz < 512) {
+                    if (!tx_send_check_cond(tx_mtx, itt, edtl, 0x02, 0x04, 0x01)) { break }
+                } else {
+                    let last_lba = (dsz / 512) - 1
+                    let rc = Vec.filled<u8>(32, 0)
+                    let rs = rc.items.slice_mut(0, 32)
+                    bshare.iscsi.wr_be64(mut rs, 0, last_lba)
+                    bshare.iscsi.wr_be32(mut rs, 8, 512)
+                    if (!tx_send_data_in_and_good(tx_mtx, itt, edtl, rc)) { break }
+                }
+            } else if (scsi_op == 0x1A || scsi_op == 0x5A) { // MODE SENSE (6/10)
+                let pc = cdb[2] & 0x3F
+                let inc_cache = pc == 0x08 || pc == 0x3F
+                let ms = if (scsi_op == 0x1A) {
+                    let b = Vec.filled<u8>(if (inc_cache) { 24 } else { 4 }, 0)
+                    b[0] = (b.len() - 1).to_u8()
+                    if (inc_cache) { b[4] = 0x08; b[5] = 0x12; b[6] = 0x04 }
+                    move b
+                } else {
+                    let b = Vec.filled<u8>(if (inc_cache) { 28 } else { 8 }, 0)
+                    let blen = b.len()
+                    bshare.iscsi.wr_be16(mut b.items.slice_mut(0, blen), 0, (blen - 2).to_u16())
+                    if (inc_cache) { b[8] = 0x08; b[9] = 0x12; b[10] = 0x04 }
+                    move b
+                }
+                if (!tx_send_data_in_and_good(tx_mtx, itt, edtl, ms)) { break }
+            } else if (scsi_op == 0x08 || scsi_op == 0x28 || scsi_op == 0x88) { // Non-zero LUN READ
+                if (!tx_send_check_cond(tx_mtx, itt, edtl, 0x05, 0x25, 0x00)) { break }
+            } else if (scsi_op == 0x0A || scsi_op == 0x2A || scsi_op == 0x8A) { // WRITE (6/10/16) -> Local CoW only!
+                wait_iscsi_reads_idle(q_mtx, stop_ev)
+                let .Some(rng) = bshare.iscsi.decode_rw_cdb(cdb) else { break }
+                let dsz: u64 = 0
+                st_mutex.with_mutex { st => dsz = st.disk_bytes }
+                let total_blocks = dsz / 512
+                if (rng.lba + rng.count.to_u64() > total_blocks) {
+                    if (!tx_send_check_cond(tx_mtx, itt, edtl, 0x05, 0x21, 0x00)) { break }
+                    continue
+                }
+                let total_bytes = rng.count.to_u64() * 512
+                let wbuf = Vec.filled<u8>(total_bytes, 0)
+                let got: u64 = 0
+                if (!pdu.data.is_empty()) {
+                    let take = std.num.min(total_bytes, pdu.data.len())
+                    bshare.platform.WinNative.copy_bytes(mut wbuf.items.slice_mut(0, total_bytes), 0, pdu.data, 0, take)
+                    got = take
+                }
+                let ok_w = true
+                // Drain unsolicited Data-Out PDUs when F=0 on WRITE command (prevents offset corruption & hangs)
+                if ((pdu.bhs[1] & 0x80) == 0 && got < total_bytes) {
+                    while (got < total_bytes && ok_w) {
+                        let .Some(dpdu) = recv_pdu(sock, stop_ev) else { ok_w = false; break }
+                        let dop = dpdu.bhs[0] & 0x3F
+                        if (dop == bshare.iscsi.OP_DATA_OUT && bshare.iscsi.rd_be32(dpdu.bhs, 16) == itt) {
+                            let d_off = bshare.iscsi.rd_be32(dpdu.bhs, 40).to_u64()
+                            let dlen = dpdu.data.len()
+                            if (d_off + dlen > total_bytes) { ok_w = false; break }
+                            if (dlen > 0) {
+                                bshare.platform.WinNative.copy_bytes(mut wbuf.items.slice_mut(0, total_bytes), d_off, dpdu.data, 0, dlen)
+                            }
+                            got = std.num.max(got, d_off + dlen)
+                            if ((dpdu.bhs[1] & 0x80) != 0) { break }
+                        } else if (dop == bshare.iscsi.OP_NOP_OUT) {
+                            c.advance_sn(dpdu.bhs)
+                            tx_mtx.with_mutex { t => t.exp_cmd_sn = c.exp_cmd_sn }
+                            let nitt = bshare.iscsi.rd_be32(dpdu.bhs, 16)
+                            if (nitt != 0xFFFF_FFFF) {
+                                let nbhs = Vec.filled<u8>(48, 0)
+                                nbhs[0] = bshare.iscsi.OP_NOP_IN
+                                nbhs[1] = 0x80
+                                for i in 8..16 { nbhs[i] = dpdu.bhs[i] }
+                                tx_mtx.with_mutex { t =>
+                                    let nrs = nbhs.items.slice_mut(0, 48)
+                                    bshare.iscsi.wr_be32(mut nrs, 16, nitt)
+                                    bshare.iscsi.wr_be32(mut nrs, 20, 0xFFFF_FFFF)
+                                    bshare.iscsi.wr_be32(mut nrs, 24, t.stat_sn)
+                                    t.stat_sn += 1
+                                    c.stat_sn = t.stat_sn
+                                    bshare.iscsi.wr_be32(mut nrs, 28, c.exp_cmd_sn)
+                                    bshare.iscsi.wr_be32(mut nrs, 32, c.exp_cmd_sn + 64)
+                                    if (!send_pdu(sock, nbhs, dpdu.data)) { ok_w = false }
+                                }
+                            }
+                        } else {
+                            // Preserve interleaved commands instead of dropping them (avoids msiscsi deadlock)
+                            pending.push(move dpdu)
                         }
                     }
                 }
+                let r2t_sn: u32 = 0
+                while (got < total_bytes && ok_w) {
+                    let chunk = std.num.min(c.max_burst_len.to_u64(), total_bytes - got)
+                    let ttt = c.next_ttt
+                    c.next_ttt += 1
+                    let r2t = Vec.filled<u8>(48, 0)
+                    r2t[0] = bshare.iscsi.OP_R2T
+                    r2t[1] = 0x80
+                    for i in 8..16 { r2t[i] = pdu.bhs[i] }
+                    tx_mtx.with_mutex { t =>
+                        let rs = r2t.items.slice_mut(0, 48)
+                        bshare.iscsi.wr_be32(mut rs, 16, itt)
+                        bshare.iscsi.wr_be32(mut rs, 20, ttt)
+                        bshare.iscsi.wr_be32(mut rs, 24, t.stat_sn)
+                        bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
+                        bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + 64)
+                        bshare.iscsi.wr_be32(mut rs, 36, r2t_sn)
+                        bshare.iscsi.wr_be32(mut rs, 40, got.to_u32())
+                        bshare.iscsi.wr_be32(mut rs, 44, chunk.to_u32())
+                        if (!send_pdu(sock, r2t, [])) { ok_w = false }
+                    }
+                    r2t_sn += 1
+                    if (!ok_w) { break }
+
+                    let burst_got: u64 = 0
+                    while (burst_got < chunk) {
+                        let .Some(dpdu) = recv_pdu(sock, stop_ev) else { ok_w = false; break }
+                        let dop = dpdu.bhs[0] & 0x3F
+                        if (dop == bshare.iscsi.OP_DATA_OUT && bshare.iscsi.rd_be32(dpdu.bhs, 16) == itt) {
+                            let d_off = bshare.iscsi.rd_be32(dpdu.bhs, 40).to_u64()
+                            let dlen = dpdu.data.len()
+                            if (d_off + dlen > total_bytes) { ok_w = false; break }
+                            if (dlen > 0) {
+                                bshare.platform.WinNative.copy_bytes(mut wbuf.items.slice_mut(0, total_bytes), d_off, dpdu.data, 0, dlen)
+                            }
+                            burst_got += dlen
+                            got = std.num.max(got, d_off + dlen)
+                        } else if (dop == bshare.iscsi.OP_NOP_OUT) {
+                            c.advance_sn(dpdu.bhs)
+                            tx_mtx.with_mutex { t => t.exp_cmd_sn = c.exp_cmd_sn }
+                            let nitt = bshare.iscsi.rd_be32(dpdu.bhs, 16)
+                            if (nitt != 0xFFFF_FFFF) {
+                                let nbhs = Vec.filled<u8>(48, 0)
+                                nbhs[0] = bshare.iscsi.OP_NOP_IN
+                                nbhs[1] = 0x80
+                                for i in 8..16 { nbhs[i] = dpdu.bhs[i] }
+                                tx_mtx.with_mutex { t =>
+                                    let nrs = nbhs.items.slice_mut(0, 48)
+                                    bshare.iscsi.wr_be32(mut nrs, 16, nitt)
+                                    bshare.iscsi.wr_be32(mut nrs, 20, 0xFFFF_FFFF)
+                                    bshare.iscsi.wr_be32(mut nrs, 24, t.stat_sn)
+                                    t.stat_sn += 1
+                                    c.stat_sn = t.stat_sn
+                                    bshare.iscsi.wr_be32(mut nrs, 28, c.exp_cmd_sn)
+                                    bshare.iscsi.wr_be32(mut nrs, 32, c.exp_cmd_sn + 64)
+                                    if (!send_pdu(sock, nbhs, dpdu.data)) { ok_w = false }
+                                }
+                                if (!ok_w) { break }
+                            }
+                        } else {
+                            // Preserve interleaved commands instead of dropping them (avoids msiscsi deadlock)
+                            pending.push(move dpdu)
+                        }
+                    }
+                }
+                if (!ok_w) { break }
+                st_mutex.with_mutex { st => st.write_sectors(rng.lba, rng.count, wbuf) }
+                let ok_r = false
+                tx_mtx.with_mutex { t =>
+                    c.stat_sn = t.stat_sn
+                    ok_r = c.send_scsi_resp(itt, edtl, total_bytes.to_u32(), 0x00, [])
+                    t.stat_sn = c.stat_sn
+                }
+                if (!ok_r) { break }
+            } else if (scsi_op == 0x35 || scsi_op == 0x91) { // SYNCHRONIZE CACHE (10/16)
+                wait_iscsi_reads_idle(q_mtx, stop_ev)
+                st_mutex.with_mutex { st => st.flush() }
+                let ok_r = false
+                tx_mtx.with_mutex { t =>
+                    c.stat_sn = t.stat_sn
+                    ok_r = c.send_scsi_resp(itt, edtl, 0, 0x00, [])
+                    t.stat_sn = c.stat_sn
+                }
+                if (!ok_r) { break }
+            } else if (scsi_op == 0x1B || scsi_op == 0x1E || scsi_op == 0x2F) {
+                let ok_r = false
+                tx_mtx.with_mutex { t =>
+                    c.stat_sn = t.stat_sn
+                    ok_r = c.send_scsi_resp(itt, edtl, 0, 0x00, [])
+                    t.stat_sn = c.stat_sn
+                }
+                if (!ok_r) { break }
+            } else {
+                if (!tx_send_check_cond(tx_mtx, itt, edtl, 0x05, 0x20, 0x00)) { break }
             }
-            if (!ok_w) { break }
-            st_mutex.with_mutex { st => st.write_sectors(rng.lba, rng.count, wbuf) }
-            if (!c.send_scsi_resp(itt, edtl, total_bytes.to_u32(), 0x00, [])) { break }
-        } else if (scsi_op == 0x35 || scsi_op == 0x91) { // SYNCHRONIZE CACHE (10/16)
-            st_mutex.with_mutex { st => st.flush() }
-            if (!c.send_scsi_resp(itt, edtl, 0, 0x00, [])) { break }
-        } else if (scsi_op == 0x1B || scsi_op == 0x1E || scsi_op == 0x2F) {
-            if (!c.send_scsi_resp(itt, edtl, 0, 0x00, [])) { break }
-        } else {
-            if (!c.send_check_cond(itt, edtl, 0x05, 0x20, 0x00)) { break }
         }
+
+        q_mtx.with_mutex { q => q.closing = true }
+        bshare.platform.WinNative.sem_post(work_sem, 4)
+        std.Vec.drain_with(move workers) { move wt => std.tasks.Task.join_ok(move wt) }
     }
+
+    std.sync.Shared.release_mutex(move q_mtx)
+    std.sync.Shared.release_mutex(move tx_mtx)
+    bshare.platform.WinNative.sem_close(work_sem)
     st_mutex.with_mutex { st => st.write_stats(true) }
 }
 

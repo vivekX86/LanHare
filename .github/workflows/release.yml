@@ -1,0 +1,132 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup LLVM (clang / lld-link)
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files\LLVM\bin\clang.exe") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          } else {
+            choco install llvm -y --no-progress
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+      - name: Setup Blood v0.0.25
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "blood-0.0.25.zip"
+          $dst = Join-Path $env:RUNNER_TEMP "blood-0.0.25"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-windows-x86_64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $bloodExe = Get-ChildItem -Path $dst -Filter "blood.exe" -Recurse | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found in release archive" }
+          $bloodExe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $bloodExe.FullName --version
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $v = $env:GITHUB_REF_NAME.Substring(1)
+          } else {
+            $m = Select-String -Path "package.blood" -Pattern 'version:\s*"([^"]+)"' | Select-Object -First 1
+            $v = if ($m) { $m.Matches[0].Groups[1].Value } else { "0.1.6" }
+          }
+          $exeName = "LanHare_v$v.exe"
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "exe_name=$exeName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Building $exeName"
+
+      - name: Check & Test
+        shell: pwsh
+        run: |
+          blood check --all-errors
+          blood test
+
+      - name: Build release binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "bin" -Force | Out-Null
+          $out = "bin\${{ steps.ver.outputs.exe_name }}"
+          blood build --release -o $out
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\embed_manifest.ps1 -ExePath $out
+          Get-Item $out | Select-Object Name, Length
+
+      - name: Upload unsigned artifact
+        id: upload_unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: lanhare-unsigned
+          path: bin/${{ steps.ver.outputs.exe_name }}
+
+      - name: Check if SignPath is configured
+        id: signpath_cfg
+        shell: pwsh
+        env:
+          SP_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SP_ORG: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          $ready = ($env:GITHUB_REF -like "refs/tags/v*") -and (-not [string]::IsNullOrWhiteSpace($env:SP_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SP_ORG))
+          "enabled=$($ready.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Sign release binary with SignPath.io
+        if: steps.signpath_cfg.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: lanhare
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload_unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: ./signed-artifacts
+
+      - name: Stage final binary & SHA256
+        shell: pwsh
+        run: |
+          $exeName = "${{ steps.ver.outputs.exe_name }}"
+          $target = "bin\$exeName"
+          if (Test-Path ".\signed-artifacts") {
+            $signed = Get-ChildItem -Path ".\signed-artifacts" -Filter $exeName -Recurse | Select-Object -First 1
+            if ($signed) {
+              Copy-Item -Path $signed.FullName -Destination $target -Force
+              Write-Host "Using SignPath-signed binary: $($signed.FullName)"
+            }
+          }
+          $hash = (Get-FileHash -Path $target -Algorithm SHA256).Hash.ToLower()
+          "$hash  $exeName" | Out-File -FilePath "bin\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "bin\SHA256SUMS.txt"
+
+      - name: Upload final release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanHare-v${{ steps.ver.outputs.version }}
+          path: |
+            bin/${{ steps.ver.outputs.exe_name }}
+            bin/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: LanHare ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            bin/${{ steps.ver.outputs.exe_name }}
+            bin/SHA256SUMS.txt

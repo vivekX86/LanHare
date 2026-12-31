@@ -368,10 +368,10 @@ priv fn encode_dirs(
         let set_start = cursor
         let set_bytes = (1 + ns + 1) * 32
 
-        // 0x85 File Directory Entry
+        // 0x85 File Directory Entry (Archive only so client CoW can patch .acf/.vdf locally; host stays read-only via NBD)
         data[cursor] = 0x85
         data[cursor + 1] = sec_count
-        let attrs: u16 = if (ch.is_dir) { 0x0010 } else { 0x0021 } // Directory or ReadOnly+Archive
+        let attrs: u16 = if (ch.is_dir) { 0x0010 } else { 0x0020 }
         write_u16_le(mut data, cursor + 4, attrs)
         write_u32_le(mut data, cursor + 8, dos_ts)
         write_u32_le(mut data, cursor + 12, dos_ts)
@@ -462,7 +462,7 @@ pub fn VirtualExFat.read_at(v: VirtualExFat, vol_offset: u64, mut dst: [u8]) -> 
 
         if (cur < v.boot_region.len()) {
             let n = std.num.min(rem, v.boot_region.len() - cur)
-            for i in 0..n { dst[pos + i] = v.boot_region[cur + i] }
+            bshare.platform.WinNative.copy_bytes(mut dst, pos, v.boot_region, cur, n)
             pos += n
             continue
         }
@@ -526,8 +526,12 @@ pub fn VirtualExFat.read_at(v: VirtualExFat, vol_offset: u64, mut dst: [u8]) -> 
 
         if (cluster >= v.upcase_first_cluster && cluster < v.upcase_first_cluster + v.upcase_cluster_count) {
             let uoff = (cluster - v.upcase_first_cluster).to_u64() * cs + off_in_cluster
-            for i in 0..step {
-                dst[pos + i] = if (uoff + i < v.upcase_table.len()) { v.upcase_table[uoff + i] } else { 0 }
+            if (uoff < v.upcase_table.len()) {
+                let n = std.num.min(step, v.upcase_table.len() - uoff)
+                bshare.platform.WinNative.copy_bytes(mut dst, pos, v.upcase_table, uoff, n)
+                for i in n..step { dst[pos + i] = 0 }
+            } else {
+                for i in 0..step { dst[pos + i] = 0 }
             }
             pos += step
             continue
@@ -539,8 +543,12 @@ pub fn VirtualExFat.read_at(v: VirtualExFat, vol_offset: u64, mut dst: [u8]) -> 
                 let de = v.dir_extents[di]
                 if (cluster >= de.start_cluster && cluster < de.end_cluster) {
                     let doff = (cluster - de.start_cluster).to_u64() * cs + off_in_cluster
-                    for i in 0..step {
-                        dst[pos + i] = if (doff + i < de.data.len()) { de.data[doff + i] } else { 0 }
+                    if (doff < de.data.len()) {
+                        let n = std.num.min(step, de.data.len() - doff)
+                        bshare.platform.WinNative.copy_bytes(mut dst, pos, de.data, doff, n)
+                        for i in n..step { dst[pos + i] = 0 }
+                    } else {
+                        for i in 0..step { dst[pos + i] = 0 }
                     }
                     copied = true
                     break

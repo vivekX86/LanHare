@@ -22,9 +22,23 @@ uint64_t bsw_tcp_connect(const uint8_t *ip, size_t ip_len, uint16_t port, int32_
 int32_t  bsw_tcp_tune(uint64_t fd, int32_t nodelay, int32_t buf_bytes);
 int32_t  bsw_tcp_send(uint64_t fd, const uint8_t *data, size_t len);
 int32_t  bsw_tcp_recv(uint64_t fd, uint8_t *buf, size_t len, int32_t timeout_ms);
+int32_t  bsw_tcp_recv_exact(uint64_t fd, uint8_t *buf, size_t len, int32_t timeout_ms);
 int32_t  bsw_tcp_shutdown(uint64_t fd);
 int32_t  bsw_tcp_close(uint64_t fd);
 int32_t  bsw_local_port_listening(uint16_t port);
+
+// Fast buffer copy & coalesced iSCSI PDU send
+void     bsw_copy_bytes(uint8_t *dst, size_t dst_len, size_t dst_off, const uint8_t *src, size_t src_len, size_t src_off, size_t count);
+int32_t  bsw_send_iscsi_pdu(uint64_t fd, const uint8_t *bhs, size_t bhs_len, const uint8_t *data, size_t data_len);
+int32_t  bsw_send_iscsi_data_in_and_good(uint64_t fd, uint32_t itt, uint32_t edtl, uint32_t stat_sn, uint32_t exp_cmd_sn, uint32_t max_cmd_sn, uint32_t max_seg, const uint8_t *data, size_t data_len);
+
+// Pipelined NBD client with 128 MB LRU cache & adaptive sequential prefetch
+uint64_t bsw_nbd_client_create(const uint8_t *host_ip, size_t ip_len, uint16_t port, uint64_t stop_ev, uint64_t cached_disk_bytes);
+int32_t  bsw_nbd_client_ensure_connected(uint64_t client, uint64_t *disk_bytes_out, size_t disk_bytes_len);
+int32_t  bsw_nbd_client_read(uint64_t client, uint64_t start_lba, uint32_t count, uint8_t *out, size_t out_len);
+int32_t  bsw_nbd_client_stats(uint64_t client, uint64_t *stats_out, size_t stats_len);
+void     bsw_nbd_client_reset_cache(uint64_t client);
+void     bsw_nbd_client_close(uint64_t client);
 
 uint64_t bsw_udp_open_broadcast(uint16_t bind_port);
 int32_t  bsw_udp_send_to(uint64_t fd, const uint8_t *ip, size_t ip_len, uint16_t port, const uint8_t *data, size_t len);
@@ -37,6 +51,10 @@ int32_t  bsw_https_req(const uint8_t *host, size_t host_len,
                        const uint8_t *body, size_t body_len,
                        uint32_t *status_out, size_t status_len,
                        uint8_t *resp_out, size_t resp_cap);
+int32_t  bsw_https_get_bytes(const uint8_t *host, size_t host_len,
+                             const uint8_t *path, size_t path_len,
+                             uint32_t *status_out, size_t status_len,
+                             uint8_t *resp_out, size_t resp_cap);
 uint64_t bsw_http_head_size(const uint8_t *url, size_t url_len);
 int32_t  bsw_http_read_range(const uint8_t *url, size_t url_len, uint64_t offset, uint8_t *buf, size_t len);
 
@@ -79,6 +97,7 @@ int32_t  bsw_reg_write_dword(const uint8_t *subkey, size_t sub_len, const uint8_
 int32_t  bsw_clipboard_set(const uint8_t *text, size_t len);
 int32_t  bsw_open_url_or_path(const uint8_t *target, size_t len);
 int32_t  bsw_launch_game_exe(const uint8_t *exe_path, size_t exe_len, const uint8_t *work_dir, size_t work_len, const uint8_t *steam_appid, size_t appid_len);
+uint32_t bsw_launch_game_exe_pid(const uint8_t *exe_path, size_t exe_len, const uint8_t *work_dir, size_t work_len, const uint8_t *steam_appid, size_t appid_len);
 uint32_t bsw_launch_detached_proxy(const uint8_t *host_ip, size_t ip_len, const uint8_t *overlay_dir, size_t ov_len, const uint8_t *iqn, size_t iqn_len, uint16_t port, const uint8_t *stop_ev, size_t ev_len);
 int32_t  bsw_is_pid_alive(uint32_t pid);
 int32_t  bsw_wait_pid(uint32_t pid, uint32_t timeout_ms);
@@ -90,6 +109,12 @@ int32_t  bsw_open_and_signal_event(const uint8_t *name, size_t name_len);
 int32_t  bsw_event_is_signaled(uint64_t handle);
 int32_t  bsw_close_event(uint64_t handle);
 
+uint64_t bsw_sem_create(int32_t initial_count, int32_t max_count);
+void     bsw_sem_post(uint64_t handle, int32_t count);
+int32_t  bsw_sem_wait(uint64_t handle, uint32_t timeout_ms);
+void     bsw_sem_close(uint64_t handle);
+
+int32_t  bsw_is_elevated(void);
 int32_t  bsw_run_ps_hidden(const uint8_t *script, size_t script_len, int32_t elevated, uint8_t *out, size_t out_len);
 int32_t  bsw_run_diskpart(const uint8_t *script, size_t script_len, uint8_t *err_out, size_t err_cap);
 int32_t  bsw_pick_folder(const uint8_t *title, size_t title_len, uint8_t *out, size_t out_len);

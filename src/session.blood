@@ -26,8 +26,6 @@ pub struct RuntimeState {
     pub host_drive: str = ""
     pub host_nbd_active: bool = false
     pub host_nbd_status: str = "Stopped"
-    pub host_invite_code: str = ""
-    pub host_invite_mode: str = ""
     pub host_bundle_json: str = "{\"nbd_active\":false,\"games\":[]}"
     pub host_game_count: u64 = 0
     pub host_clients: Vec<ClientPeer> = []
@@ -56,10 +54,22 @@ pub struct RuntimeState {
     pub cli_stop_event: str = ""
     pub cli_is_local: bool = false
     pub cli_games: Vec<bshare.steam.GameEntry> = []
+    pub cli_banners: Map<str, str> = Map.new()
+    pub cli_meta_req: bool = false
+    pub cli_meta_busy: bool = false
+    pub cli_meta_dirty: bool = false
+    pub cli_scanning: bool = false
+    pub cli_scan_until_ms: u64 = 0
+    pub update_available: bool = false
+    pub update_tag: str = ""
+    pub update_url: str = ""
+    pub cli_launch_req: bool = false
+    pub cli_launch_appid: str = ""
+    pub cli_launching_appid: str = ""
+    pub cli_running_pids: Map<str, u32> = Map.new()
     pub cli_last_rtt_ms: u64 = 0
 
     pub discovered: Vec<bshare.discovery.DiscoveredPeer> = []
-    pub local_codes: Map<str, str> = Map.new()
     pub logs: Vec<LogLine> = []
 
     // Raw telemetry totals updated by host NBD/control workers and client proxy_stats.json reader
@@ -80,7 +90,7 @@ pub struct RuntimeState {
 }
 
 pub fn RuntimeState.new() -> RuntimeState {
-    RuntimeState { local_codes: Map.new() }
+    RuntimeState { cli_banners: Map.new(), cli_running_pids: Map.new() }
 }
 
 pub fn RuntimeState.push_log(mut rt: RuntimeState, time: str, level: str, text: str) {
@@ -105,11 +115,11 @@ pub fn is_local_ip(ip: str) -> bool needs { bshare.platform.WinNative } {
     false
 }
 
-/// Resolves user input (direct IPv4, local offline code, Base36 LAN code, or PwPush cloud code) to a host IP.
-pub fn resolve_join_target(input: str, local_codes: Map<str, str>) -> Result<str, str> needs { bshare.platform.WinNative } {
+/// Resolves user input (IPv4 address, localhost, or HTTP URL) to a host address.
+pub fn resolve_join_target(input: str) -> Result<str, str> {
     let raw = input.trim()
     if (raw.is_empty()) {
-        return .Err("Enter a Host IP, invite code, or pick a LAN host.")
+        return .Err("Enter the host IP address or pick a nearby PC.")
     }
     if (raw.starts_with("http://") || raw.starts_with("https://")) {
         return .Ok(raw.clone())
@@ -118,34 +128,7 @@ pub fn resolve_join_target(input: str, local_codes: Map<str, str>) -> Result<str
         let clean = bshare.protocol.strip_port(raw)
         return .Ok(if (clean == "localhost") { "127.0.0.1" } else { clean })
     }
-    let low = bshare.protocol.ascii_lower(raw)
-    if (local_codes.lookup(low) is .Some(ip)) {
-        return .Ok(ip)
-    }
-    // Try PwPush cloud code first if online, then offline Base36 code
-    if (bshare.win.pwpush_fetch(raw) is .Some(payload)) {
-        if (bshare.protocol.is_valid_ipv4(payload)) {
-            return .Ok(bshare.protocol.strip_port(payload))
-        }
-    }
-    if (bshare.protocol.decode_lan_code(raw) is .Some(ip)) {
-        return .Ok(ip)
-    }
-    .Err("Could not resolve '${raw}'. Use an invite code, LAN host, or IPv4 address.")
-}
-
-/// Generates a cloud PwPush burn-on-read invite code, falling back cleanly to offline Base36 LAN code.
-pub struct InviteResult {
-    pub code: str
-    pub mode: str
-}
-
-pub fn create_invite_code(ip: str) -> InviteResult needs { bshare.platform.WinNative } {
-    if (bshare.win.pwpush_create(ip, 600) is .Some(tok)) {
-        return InviteResult { code: tok, mode: "Cloud Burn-on-Read (10m, 1 view)" }
-    }
-    let code = bshare.protocol.encode_lan_code(ip) ?? ip.clone()
-    InviteResult { code, mode: "Offline LAN Code (Base36)" }
+    .Err("Enter a valid IPv4 address (for example 192.168.1.55).")
 }
 
 /// Runs the background UDP 9001 auto-discovery listener and periodic host beacon broadcaster.
@@ -176,17 +159,37 @@ pub fn discovery_loop(
         let h_drv = ""
         let h_games: u64 = 0
         let h_nbd = false
+        let cli_conn = false
+        let scan_until: u64 = 0
+        let scanning = false
 
         rt_mutex.with_mutex { rt =>
             stopping = rt.app_stopping
             hosting = rt.host_active
+            cli_conn = rt.cli_connected
             h_ip = rt.host_ip.clone()
             h_drv = rt.host_drive.clone()
             h_games = rt.host_game_count
             h_nbd = rt.host_nbd_active
-            bshare.discovery.prune_stale_peers(mut rt.discovered, now)
+            scan_until = rt.cli_scan_until_ms
+            scanning = rt.cli_scanning
+            if (scanning && now >= scan_until) {
+                rt.cli_scanning = false
+                scanning = false
+            }
+            if (scanning) {
+                bshare.discovery.prune_stale_peers(mut rt.discovered, now)
+            }
         }
         if (stopping) { break }
+        if (!hosting && !scanning) {
+            bshare.platform.WinNative.sleep_ms(300)
+            continue
+        }
+        if (cli_conn && !hosting) {
+            bshare.platform.WinNative.sleep_ms(400)
+            continue
+        }
 
         // Broadcast beacon every 2s while hosting
         if (hosting && !h_ip.is_empty() && now - last_beacon_ms >= bshare.discovery.BEACON_INTERVAL_MS) {
@@ -219,18 +222,21 @@ pub fn discovery_loop(
             )
         }
 
-        // Listen for beacons (500ms timeout)
+        // Only listen for beacons during an explicit user-triggered Scan window
+        if (!scanning) {
+            bshare.platform.WinNative.sleep_ms(300)
+            continue
+        }
         let n = bshare.platform.WinNative.udp_recv_from(
             udp,
             mut recv_buf.items.slice_mut(0, 4096),
             mut sender_buf.items.slice_mut(0, 64),
             mut sender_len.items.slice_mut(0, 1),
-            500,
+            350,
         )
         if (n > 0) {
             let s_ip = bshare.win.read_str_from_buf(sender_buf, sender_len[0].to_i32())
             if (bshare.discovery.decode_beacon(recv_buf[0..n.to_u64()], s_ip, now) is .Some(peer)) {
-                // Skip our own beacon unless debugging
                 if (!(hosting && peer.ip == h_ip)) {
                     rt_mutex.with_mutex { rt =>
                         let _ = bshare.discovery.upsert_peer(mut rt.discovered, move peer)
@@ -407,16 +413,8 @@ priv fn serve_nbd_conn(
     move stop: std.sync.Shared<std.sync.Atomic<bool>>,
     move bytes_served: std.sync.Shared<std.sync.Atomic<u64>>,
     move requests_served: std.sync.Shared<std.sync.Atomic<u64>>,
-) needs { bshare.platform.WinNative } {
-    defer {
-        std.sync.Shared.release(move backing_sh)
-        std.sync.Shared.release_atomic(move stop)
-        std.sync.Shared.release_atomic(move bytes_served)
-        std.sync.Shared.release_atomic(move requests_served)
-    }
-    backing_sh.with { backing =>
-        bshare.nbd_srv.serve_client(cs, backing, stop, bytes_served, requests_served)
-    }
+) needs { bshare.platform.WinNative, std.tasks.Tasks } {
+    bshare.nbd_srv.serve_client_shared(cs, move backing_sh, move stop, move bytes_served, move requests_served)
 }
 
 /// Starts the host NBD server accept loop using a shared read-only export backing.
@@ -503,7 +501,6 @@ pub fn host_supervisor_loop(
                 let bundle = bshare.library.build_host_bundle_json(h_drv, true)
                 let games = bshare.library.scan_all_games(h_drv)
                 let gcount = games.len()
-                let inv = create_invite_code(h_ip)
                 let now_s = bshare.win.local_hms()
                 stop_flag.with { a => a.store(false, .Release) }
                 bytes_served.with { a => a.store(0, .Relaxed) }
@@ -512,11 +509,8 @@ pub fn host_supervisor_loop(
                     rt.host_active = true
                     rt.host_nbd_active = true
                     rt.host_nbd_status = nbd_msg
-                    rt.host_invite_code = inv.code.clone()
-                    rt.host_invite_mode = inv.mode
                     rt.host_bundle_json = bundle
                     rt.host_game_count = gcount
-                    rt.local_codes.insert(bshare.protocol.ascii_lower(inv.code), h_ip.clone())
                     rt.push_log(now_s, "OK", "Hosting ${h_drv} on ${h_ip}:9000 + NBD 10809 (${gcount} games)")
                 }
 
@@ -546,8 +540,6 @@ pub fn host_supervisor_loop(
                     rt.host_active = false
                     rt.host_nbd_active = false
                     rt.host_nbd_status = "Stopped"
-                    rt.host_invite_code = ""
-                    rt.host_invite_mode = ""
                     rt.host_clients = []
                     rt.push_log(end_s, "INFO", "Host session stopped.")
                 }
@@ -709,18 +701,28 @@ pub fn client_supervisor_loop(
         let stopping = false
         let do_conn = false
         let do_disc = false
+        let do_launch = false
+        let launch_appid = ""
         let target = ""
         let pref_ltr = ""
         let connected = false
         let ctrl_sock: u64 = 0
         let host_ip = ""
         let mount_ltr = ""
+        let daemon_pid: u32 = 0
+        let stop_ev = ""
+        let has_nbd = false
+        let drive_ok = false
         rt_mutex.with_mutex { rt =>
             stopping = rt.app_stopping
             connected = rt.cli_connected
             ctrl_sock = rt.cli_ctrl_sock
             host_ip = rt.cli_host_ip.clone()
             mount_ltr = rt.cli_mount_letter.clone()
+            daemon_pid = rt.cli_daemon_pid
+            stop_ev = rt.cli_stop_event.clone()
+            has_nbd = rt.cli_has_nbd
+            drive_ok = rt.cli_drive_ok
             if (rt.cli_disconnect_req) {
                 do_disc = true
                 rt.cli_disconnect_req = false
@@ -731,13 +733,72 @@ pub fn client_supervisor_loop(
                 rt.cli_connecting = true
                 target = rt.cli_connect_target.clone()
                 pref_ltr = rt.cli_connect_letter.clone()
+            } else if (rt.cli_launch_req) {
+                do_launch = true
+                rt.cli_launch_req = false
+                launch_appid = rt.cli_launch_appid.clone()
             }
         }
         if (stopping) {
-            if (connected || ctrl_sock != 0) {
+            // Always tear down gracefully on direct window close (even while reconnecting or half-mounted)
+            if (connected || ctrl_sock != 0 || daemon_pid != 0 || !stop_ev.is_empty() || has_nbd || drive_ok) {
                 disconnect_client(rt_mutex)
             }
             break
+        }
+        if (do_launch) {
+            let game_opt: Option<bshare.steam.GameEntry> = .None
+            let existing_pid: u32 = 0
+            rt_mutex.with_mutex { rt =>
+                existing_pid = rt.cli_running_pids.lookup(launch_appid) ?? 0
+                for i in 0..rt.cli_games.len() {
+                    if (rt.cli_games[i].appid == launch_appid) {
+                        game_opt = .Some(rt.cli_games[i].clone())
+                        break
+                    }
+                }
+            }
+            match game_opt {
+                .Some(g) => {
+                    let live_pid: u32 = if (existing_pid != 0 && bshare.platform.WinNative.is_pid_alive(existing_pid) != 0) {
+                        existing_pid
+                    } else if (!g.folder_path.is_empty()) {
+                        bshare.library.find_running_game_pid(g.folder_path)
+                    } else {
+                        0
+                    }
+                    if (live_pid != 0) {
+                        let t = bshare.win.local_hms()
+                        rt_mutex.with_mutex { rt =>
+                            rt.cli_running_pids.insert(launch_appid.clone(), live_pid)
+                            if (rt.cli_launching_appid == launch_appid) { rt.cli_launching_appid = "" }
+                            rt.push_log(t, "INFO", "${g.name} is already running (PID ${live_pid}).")
+                        }
+                    } else {
+                        let res = bshare.library.launch_game_info(g)
+                        let t = bshare.win.local_hms()
+                        rt_mutex.with_mutex { rt =>
+                            if (rt.cli_launching_appid == launch_appid) { rt.cli_launching_appid = "" }
+                            if (res.ok && res.pid != 0) {
+                                rt.cli_running_pids.insert(launch_appid.clone(), res.pid)
+                                rt.push_log(t, "OK", "Launched ${g.name} (PID ${res.pid}).")
+                            } else if (res.ok) {
+                                rt.push_log(t, "OK", "Launched ${g.name}.")
+                            } else {
+                                rt.push_log(t, "ERR", "Could not launch ${g.name}.")
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    let t = bshare.win.local_hms()
+                    rt_mutex.with_mutex { rt =>
+                        if (rt.cli_launching_appid == launch_appid) { rt.cli_launching_appid = "" }
+                        rt.push_log(t, "ERR", "Game not found.")
+                    }
+                }
+            }
+            continue
         }
         if (do_disc) {
             waiting_pong = false
@@ -778,8 +839,28 @@ pub fn client_supervisor_loop(
             if (now - last_drv_check_ms >= 2000) {
                 last_drv_check_ms = now
                 let drv_ok = !mount_ltr.is_empty() && bshare.win.is_dir("${mount_ltr}\\")
+                let snap_games: Vec<bshare.steam.GameEntry> = []
+                let prev_pids: Map<str, u32> = Map.new()
                 rt_mutex.with_mutex { rt =>
                     rt.cli_drive_ok = drv_ok
+                    snap_games = rt.cli_games.clone()
+                    prev_pids = rt.cli_running_pids.clone()
+                }
+                let next_pids: Map<str, u32> = Map.new()
+                for gi in 0..snap_games.len() {
+                    let g = snap_games[gi]
+                    let old_pid = prev_pids.lookup(g.appid) ?? 0
+                    if (old_pid != 0 && bshare.platform.WinNative.is_pid_alive(old_pid) != 0) {
+                        next_pids.insert(g.appid.clone(), old_pid)
+                    } else if (!g.folder_path.is_empty()) {
+                        let found = bshare.library.find_running_game_pid(g.folder_path)
+                        if (found != 0) {
+                            next_pids.insert(g.appid.clone(), found)
+                        }
+                    }
+                }
+                rt_mutex.with_mutex { rt =>
+                    rt.cli_running_pids = move next_pids
                 }
             }
 
@@ -981,11 +1062,7 @@ pub fn connect_client_mode(
     rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     force_remote_iscsi: bool,
 ) -> Result<str, str> needs { bshare.platform.WinNative } {
-    let local_codes: Map<str, str> = Map.new()
-    rt_mutex.with_mutex { rt =>
-        local_codes = rt.local_codes.clone()
-    }
-    let host_ip = resolve_join_target(raw_target, local_codes)?
+    let host_ip = resolve_join_target(raw_target)?
     let letter = if (preferred_letter.trim().is_empty()) {
         bshare.win.pick_free_drive_letter("G:")
     } else {
@@ -1028,14 +1105,19 @@ pub fn connect_client_mode(
     // Sweep any leftover LanHare subst drives from previous crashed/unclean sessions first
     cleanup_stale_client_substs(letter)
     let backing_root = ""
+    let chosen_letter = letter.clone()
+    let lib_subpath = subpath.clone()
+    let linked_count: u64 = 0
+    let synced_count: u64 = 0
+    let last_err = ""
     let daemon_pid: u32 = 0
     let stop_ev = ""
     let mount_note = ""
 
-    if (local_host) {
-        backing_root = host_drv.clone()
-        mount_note = "Local host share • ${letter}\\"
-    } else if (nbd_active) {
+    // Undo any stale hidden drive registry flag from older versions
+    bshare.win.unhide_lanhare_drives()
+
+    if (!local_host && nbd_active) {
         let ov_dir = bshare.win.join_win(data_dir, "cow_cache")
         let _ = bshare.win.mkdir_all(ov_dir)
         let stats_p = bshare.win.join_win(ov_dir, "proxy_stats.json")
@@ -1051,6 +1133,12 @@ pub fn connect_client_mode(
                 }
             }
         } else {
+            // Wipe stale CoW overlay before starting a fresh proxy so old sectors never corrupt the new volume
+            let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(bshare.win.join_win(ov_dir, "cow_data.bin")))
+            let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(bshare.win.join_win(ov_dir, "cow_index.bin")))
+            let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(bshare.win.join_win(ov_dir, "disk_meta.txt")))
+            let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(bshare.win.join_win(ov_dir, "disk_meta.bin")))
+            let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(stats_p))
             stop_ev = "LanHareIscsiStop_${bshare.win.now_ms()}"
             daemon_pid = bshare.platform.WinNative.launch_detached_proxy(
                 std.bytes.of_str(host_ip),
@@ -1083,12 +1171,11 @@ pub fn connect_client_mode(
             }
         }
 
+        // Mount the iSCSI virtual disk DIRECTLY at the chosen drive letter (no subst, no junctions, no NoDrives hiding!)
         let bdir = bshare.win.join_win(bshare.win.join_win(data_dir, "clients"), "_backing")
-        let _ = bshare.win.mkdir_all(bdir)
-        let _ = bshare.platform.WinNative.set_hidden(std.bytes.of_str(bdir))
         let res_path = bshare.win.join_win(data_dir, "iscsi_mount_result.txt")
         let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(res_path))
-        let avoid_ch = if (!letter.is_empty()) { letter[0..1].clone() } else { "G" }
+        let want_ch = if (!letter.is_empty()) { letter[0..1].clone() } else { "G" }
         let bdir_esc = ps_escape_single(bdir)
         let res_esc = ps_escape_single(res_path)
         let ps_b = std.bytes.Bytes.new()
@@ -1096,19 +1183,29 @@ pub fn connect_client_mode(
         ps_b.push_str("$$res='${res_esc}'\r\n")
         ps_b.push_str("$$iqn='${bshare.protocol.ISCSI_TARGET_IQN}'\r\n")
         ps_b.push_str("$$bdir='${bdir_esc}'\r\n")
-        ps_b.push_str("$$avoid='${avoid_ch}'\r\n")
-        ps_b.push_str("if(-not(Test-Path $$bdir)){New-Item -ItemType Directory -Path $$bdir -Force|Out-Null}\r\n")
-        ps_b.push_str("Set-Service -Name msiscsi -StartupType Automatic\r\n")
-        ps_b.push_str("Start-Service -Name msiscsi\r\n")
+        ps_b.push_str("$$want='${want_ch}'\r\n")
+        ps_b.push_str("$$step='init'\r\n")
+        ps_b.push_str("function Set-Step([string]$$s){$$script:step=$$s; try{[IO.File]::WriteAllText($$res, 'STEP=' + $$s, [Text.UTF8Encoding]::new($$false))}catch{}}\r\n")
+        ps_b.push_str("try {\r\n")
+        ps_b.push_str("Set-Step 'clean-old-mount'\r\n")
+        ps_b.push_str("if(Test-Path $$bdir){try{& mountvol.exe $$bdir /D 2>$$null|Out-Null}catch{}}\r\n")
+        ps_b.push_str("Set-Step 'start-msiscsi'\r\n")
+        ps_b.push_str("$$svc=Get-Service -Name msiscsi -ErrorAction SilentlyContinue\r\n")
+        ps_b.push_str("if($$svc -and $$svc.StartType -ne 'Automatic'){Set-Service -Name msiscsi -StartupType Automatic}\r\n")
+        ps_b.push_str("if($$svc -and $$svc.Status -ne 'Running'){Start-Service -Name msiscsi}\r\n")
+        ps_b.push_str("Set-Step 'add-portal'\r\n")
         ps_b.push_str("if(Get-Command New-IscsiTargetPortal -ErrorAction SilentlyContinue){\r\n")
         ps_b.push_str("  $$p=Get-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260\r\n")
         ps_b.push_str("  if(-not $$p){New-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260|Out-Null}\r\n")
         ps_b.push_str("  else{Update-IscsiTargetPortal -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260|Out-Null}\r\n")
+        ps_b.push_str("  Set-Step 'connect-target'\r\n")
         ps_b.push_str("  $$s=Get-IscsiSession|Where-Object{$$_.TargetNodeAddress -eq $$iqn}\r\n")
         ps_b.push_str("  if(-not $$s){Connect-IscsiTarget -NodeAddress $$iqn -TargetPortalAddress '127.0.0.1' -TargetPortalPortNumber 3260 -IsPersistent $$false|Out-Null}\r\n")
         ps_b.push_str("}\r\n")
+        ps_b.push_str("Set-Step 'connect-target-cli'\r\n")
         ps_b.push_str("$$s2=Get-IscsiSession|Where-Object{$$_.TargetNodeAddress -eq $$iqn}\r\n")
         ps_b.push_str("if(-not $$s2){& iscsicli.exe AddTargetPortal 127.0.0.1 3260|Out-Null; & iscsicli.exe QLoginTarget $$iqn|Out-Null}\r\n")
+        ps_b.push_str("Set-Step 'wait-disk'\r\n")
         ps_b.push_str("$$d=$$null\r\n")
         ps_b.push_str("for($$i=0;$$i -lt 24;$$i++){\r\n")
         ps_b.push_str("  $$d=Get-Disk|Where-Object{$$_.BusType -eq 'iSCSI' -and ($$_.Model -like '*LANHARE*' -or $$_.FriendlyName -like '*LANHARE*' -or $$_.FriendlyName -like '*ISCSI COW*')}|Select-Object -First 1\r\n")
@@ -1116,9 +1213,11 @@ pub fn connect_client_mode(
         ps_b.push_str("  Start-Sleep -Milliseconds 250\r\n")
         ps_b.push_str("}\r\n")
         ps_b.push_str("if(-not $$d){[IO.File]::WriteAllText($$res, 'ERR=Windows iSCSI disk did not appear.', [Text.UTF8Encoding]::new($$false)); exit 1}\r\n")
+        ps_b.push_str("Set-Step 'online-disk'\r\n")
         ps_b.push_str("if($$d.IsOffline){Set-Disk -Number $$d.Number -IsOffline $$false}\r\n")
         ps_b.push_str("if($$d.IsReadOnly){Set-Disk -Number $$d.Number -IsReadOnly $$false}\r\n")
         ps_b.push_str("Update-Disk -Number $$d.Number\r\n")
+        ps_b.push_str("Set-Step 'wait-partition'\r\n")
         ps_b.push_str("$$parts=$$null\r\n")
         ps_b.push_str("for($$pi=0;$$pi -lt 20;$$pi++){\r\n")
         ps_b.push_str("  $$parts=Get-Partition -DiskNumber $$d.Number|Where-Object{$$_.Type -ne 'Reserved' -and $$_.Size -gt 10KB}\r\n")
@@ -1126,91 +1225,213 @@ pub fn connect_client_mode(
         ps_b.push_str("  Start-Sleep -Milliseconds 250\r\n")
         ps_b.push_str("}\r\n")
         ps_b.push_str("if(-not $$parts){[IO.File]::WriteAllText($$res, 'ERR=No readable partition found on remote disk.', [Text.UTF8Encoding]::new($$false)); exit 1}\r\n")
+        ps_b.push_str("Set-Step 'assign-letter'\r\n")
         ps_b.push_str("$$used=@([IO.DriveInfo]::GetDrives()|ForEach-Object{$$_.Name.Substring(0,1).ToUpper()})\r\n")
-        ps_b.push_str("$$cand='Z','Y','X','W','V','U','T','S','R','Q','P'|Where-Object{$$_ -ne $$avoid -and ($$used -notcontains $$_)}|Select-Object -First 1\r\n")
+        ps_b.push_str("$$prefs=@($$want,'G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','X','Y','Z')\r\n")
+        ps_b.push_str("$$cand=$$prefs|Where-Object{$$_ -and ($$used -notcontains $$_)}|Select-Object -First 1\r\n")
         ps_b.push_str("$$mounted=''\r\n")
         ps_b.push_str("foreach($$pt in $$parts){\r\n")
-        ps_b.push_str("  Add-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AccessPath $$bdir\r\n")
-        ps_b.push_str("  $$after=@((Get-Partition -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber).AccessPaths|Where-Object{$$_ -and $$_ -notlike '\\\\?\\*'})\r\n")
-        ps_b.push_str("  $$has_bdir=$$after|Where-Object{$$_.TrimEnd('\\') -ieq $$bdir.TrimEnd('\\')}\r\n")
-        ps_b.push_str("  if($$has_bdir){\r\n")
-        ps_b.push_str("    foreach($$lp in $$after){\r\n")
-        ps_b.push_str("      if($$lp.Length -le 3 -and $$lp.Length -ge 2 -and $$lp[1] -eq ':'){\r\n")
-        ps_b.push_str("        Remove-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AccessPath $$lp\r\n")
-        ps_b.push_str("      }\r\n")
-        ps_b.push_str("    }\r\n")
-        ps_b.push_str("    $$mounted=($$bdir.TrimEnd('\\') + '\\'); break\r\n")
+        ps_b.push_str("  $$existing=@((Get-Partition -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber).AccessPaths|Where-Object{$$_ -and $$_.Length -ge 2 -and $$_.Length -le 3 -and $$_[1] -eq ':'})\r\n")
+        ps_b.push_str("  if($$existing.Count -gt 0){$$mounted=$$existing[0]; break}\r\n")
+        ps_b.push_str("  if($$cand){\r\n")
+        ps_b.push_str("    Add-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AccessPath \"$${cand}:\\\"\r\n")
+        ps_b.push_str("    $$after=@((Get-Partition -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber).AccessPaths|Where-Object{$$_ -and $$_.Length -ge 2 -and $$_.Length -le 3 -and $$_[1] -eq ':'})\r\n")
+        ps_b.push_str("    if($$after.Count -gt 0){$$mounted=$$after[0]; break}\r\n")
         ps_b.push_str("  }\r\n")
-        ps_b.push_str("  if($$after.Count -gt 0){$$mounted=$$after[0]; break}\r\n")
-        ps_b.push_str("  if($$cand){Add-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AccessPath \"$${cand}:\\\"}\r\n")
-        ps_b.push_str("  else{Add-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AssignDriveLetter}\r\n")
-        ps_b.push_str("  $$after2=@((Get-Partition -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber).AccessPaths|Where-Object{$$_ -and $$_ -notlike '\\\\?\\*'})\r\n")
+        ps_b.push_str("  Add-PartitionAccessPath -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber -AssignDriveLetter\r\n")
+        ps_b.push_str("  $$after2=@((Get-Partition -DiskNumber $$d.Number -PartitionNumber $$pt.PartitionNumber).AccessPaths|Where-Object{$$_ -and $$_.Length -ge 2 -and $$_.Length -le 3 -and $$_[1] -eq ':'})\r\n")
         ps_b.push_str("  if($$after2.Count -gt 0){$$mounted=$$after2[0]; break}\r\n")
         ps_b.push_str("}\r\n")
-        ps_b.push_str("if($$mounted){[IO.File]::WriteAllText($$res, 'BACKING=' + $$mounted, [Text.UTF8Encoding]::new($$false)); exit 0}\r\n")
-        ps_b.push_str("[IO.File]::WriteAllText($$res, 'ERR=Could not mount iSCSI partition.', [Text.UTF8Encoding]::new($$false)); exit 1\r\n")
+        ps_b.push_str("if($$mounted){[IO.File]::WriteAllText($$res, 'DRIVE=' + $$mounted, [Text.UTF8Encoding]::new($$false)); exit 0}\r\n")
+        ps_b.push_str("[IO.File]::WriteAllText($$res, 'ERR=Could not assign a drive letter to remote disk.', [Text.UTF8Encoding]::new($$false)); exit 1\r\n")
+        ps_b.push_str("} catch {\r\n")
+        ps_b.push_str("  try{[IO.File]::WriteAllText($$res, 'ERR=[' + $$step + '] ' + $$_.Exception.Message, [Text.UTF8Encoding]::new($$false))}catch{}\r\n")
+        ps_b.push_str("  exit 1\r\n")
+        ps_b.push_str("}\r\n")
         let ps = ps_b.to_str() catch { _ => "" }
-        let ps_out = Vec.filled<u8>(64, 0)
-        let ps_rc = bshare.platform.WinNative.run_ps_hidden(std.bytes.of_str(ps), 1, mut ps_out.items.slice_mut(0, 64))
+        let ps_out = Vec.filled<u8>(4096, 0)
+        let ps_rc = bshare.platform.WinNative.run_ps_hidden(std.bytes.of_str(ps), 1, mut ps_out.items.slice_mut(0, 4096))
         let res_txt = bshare.steam.strip_bom(bshare.win.read_file_text(res_path)).trim()
         let _ = bshare.platform.WinNative.delete_file(std.bytes.of_str(res_path))
+        let ps_len: u64 = 0
+        while (ps_len < ps_out.len() && ps_out[ps_len] != 0) { ps_len += 1 }
+        let ps_msg = bshare.win.read_str_from_buf(ps_out, ps_len.to_i32()).trim()
 
-        if (res_txt.starts_with("BACKING=")) {
-            backing_root = res_txt[8..res_txt.len()].clone().trim()
-            if (backing_root.len() >= 2 && backing_root.byte(1) == ':' && (backing_root.len() == 2 || backing_root.len() == 3)) {
-                bshare.win.hide_drive_letter(backing_root)
+        if (res_txt.starts_with("DRIVE=")) {
+            let drv = res_txt[6..res_txt.len()].clone().trim()
+            if (drv.len() >= 2 && drv.byte(1) == ':') {
+                chosen_letter = bshare.protocol.ascii_upper(drv[0..2].clone())
+                backing_root = "${chosen_letter}\\"
             }
         } else {
             cleanup_iscsi_targets()
             if (!stop_ev.is_empty()) {
                 let _ = bshare.platform.WinNative.open_and_signal_event(std.bytes.of_str(stop_ev))
             }
-            bshare.win.unhide_lanhare_drives()
+            let elevated_now = bshare.platform.WinNative.is_elevated() != 0
+            let step_note = if (res_txt.starts_with("STEP=")) { res_txt[5..res_txt.len()].clone().trim() } else { "unknown" }
             let detail = if (res_txt.starts_with("ERR=")) {
                 res_txt[4..res_txt.len()].clone().trim()
-            } else if (ps_rc != 0) {
+            } else if (!elevated_now || (ps_rc == -3 && !elevated_now)) {
                 "Windows iSCSI setup failed (allow Administrator UAC prompt)."
+            } else if (ps_rc == -2) {
+                "Windows iSCSI setup timed out during '${step_note}' (60s)."
+            } else if (ps_rc == -3) {
+                "Could not launch PowerShell for iSCSI setup (already running as Administrator)."
+            } else if (!ps_msg.is_empty()) {
+                "Windows iSCSI setup failed at '${step_note}': ${ps_msg}"
+            } else if (ps_rc != 0) {
+                "Windows iSCSI setup failed at '${step_note}' (exit code ${ps_rc}; app is already Administrator)."
             } else {
-                "Could not locate mounted iSCSI volume."
+                "Could not assign a drive letter to the remote disk."
             }
             let _ = bshare.win.send_line(sock, "BYE")
             let _ = bshare.platform.WinNative.tcp_close(sock)
             return .Err(detail)
         }
-        mount_note = "Windows iSCSI CoW"
+
+        // Wait up to 10s for Windows to expose the mounted drive root
+        let drv_ready = false
+        for _w in 0..40 {
+            if (bshare.win.is_dir("${chosen_letter}\\")) {
+                drv_ready = true
+                break
+            }
+            bshare.platform.WinNative.sleep_ms(250)
+        }
+        if (!drv_ready) {
+            let dl_ch = chosen_letter[0..1].clone()
+            let probe_ps = "$$v=Get-Volume -DriveLetter '${dl_ch}' -ErrorAction SilentlyContinue; if($$v){\"FS=$$($$v.FileSystemType) OP=$$($$v.OperationalStatus) HEALTH=$$($$v.HealthStatus) SIZE=$$($$v.Size)\"}else{\"NO_VOLUME\"}"
+            let pbuf = Vec.filled<u8>(1024, 0)
+            let _ = bshare.platform.WinNative.run_ps_hidden(std.bytes.of_str(probe_ps), 1, mut pbuf.items.slice_mut(0, 1024))
+            let plen: u64 = 0
+            while (plen < pbuf.len() && pbuf[plen] != 0) { plen += 1 }
+            let pmsg = bshare.win.read_str_from_buf(pbuf, plen.to_i32()).trim()
+            let st_json = bshare.win.read_file_text(stats_p).trim()
+            let diag_p = bshare.win.join_win(bshare.win.get_user_data_dir(), "last_connect.log")
+            let _ = bshare.win.mkdir_all(bshare.win.get_user_data_dir())
+            let _ = bshare.win.write_file_text(diag_p, "host_ip=${host_ip}\r\nchosen_letter=${chosen_letter}\r\nprobe=${pmsg}\r\nproxy_stats=${st_json}\r\n")
+            cleanup_iscsi_targets()
+            if (!stop_ev.is_empty()) {
+                let _ = bshare.platform.WinNative.open_and_signal_event(std.bytes.of_str(stop_ev))
+            }
+            let _ = bshare.win.send_line(sock, "BYE")
+            let _ = bshare.platform.WinNative.tcp_close(sock)
+            let detail = if (pmsg.is_empty()) { "volume unavailable" } else { pmsg }
+            return .Err("Drive ${chosen_letter}\\ was assigned, but Windows could not read the remote volume (${detail}).")
+        }
+
+        // Direct mount: game paths point right onto the iSCSI drive (zero subst, zero junctions!)
+        let _ = bshare.platform.WinNative.notify_drive_change(1, std.bytes.of_str("${chosen_letter}\\"))
+        bshare.library.populate_client_game_paths(mut games, chosen_letter, lib_subpath)
+
+        // Best-effort: patch Steam metadata locally into client's CoW overlay (host files never change)
+        if (has_steam_lib) {
+            let steam_exe_dbl = bshare.library.detect_local_steam_exe(true)
+            let lib_root = if (lib_subpath.is_empty()) { "${chosen_letter}\\" } else { bshare.win.join_win("${chosen_letter}\\", lib_subpath) }
+            let vdf_p = bshare.win.join_win(lib_root, "libraryfolder.vdf")
+            let raw_vdf = bshare.win.read_file_text(vdf_p)
+            let patched_vdf = bshare.steam.patch_libraryfolder_vdf(raw_vdf, steam_exe_dbl)
+            let _ = bshare.win.write_file_text(vdf_p, patched_vdf)
+            let sa_dir = bshare.win.join_win(lib_root, "steamapps")
+            for gi in 0..games.len() {
+                if (games[gi].is_steam && !games[gi].appid.is_empty()) {
+                    let acf_p = bshare.win.join_win(sa_dir, "appmanifest_${games[gi].appid}.acf")
+                    let raw_acf = bshare.win.read_file_text(acf_p)
+                    if (!raw_acf.is_empty()) {
+                        let patched_acf = bshare.steam.patch_appmanifest_acf(raw_acf, "", steam_exe_dbl)
+                        if (bshare.win.write_file_text(acf_p, patched_acf)) {
+                            synced_count += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        for gi in 0..games.len() {
+            if (!games[gi].folder_path.is_empty() && bshare.win.is_dir(games[gi].folder_path)) {
+                linked_count += 1
+            } else if (last_err.is_empty() && !games[gi].folder_path.is_empty()) {
+                last_err = "missing '${games[gi].folder_path}'"
+            }
+        }
+        mount_note = "Direct iSCSI CoW"
+    } else if (local_host) {
+        backing_root = host_drv.clone()
+        let view = bshare.library.prepare_client_view_info(host_ip, bundle_json, backing_root)
+        lib_subpath = view.library_subpath
+        linked_count = view.linked_count
+        synced_count = view.synced_count
+        last_err = view.last_err
+        let map_rc = bshare.platform.WinNative.map_subst_drive(std.bytes.of_str(chosen_letter), std.bytes.of_str(view.mount_folder))
+        if (map_rc == -3) {
+            chosen_letter = bshare.win.pick_free_drive_letter(chosen_letter)
+            map_rc = bshare.platform.WinNative.map_subst_drive(std.bytes.of_str(chosen_letter), std.bytes.of_str(view.mount_folder))
+        }
+        if (map_rc != 0) {
+            bshare.library.cleanup_client_junctions(host_ip, lib_subpath)
+            let _ = bshare.win.send_line(sock, "BYE")
+            let _ = bshare.platform.WinNative.tcp_close(sock)
+            return .Err("Windows could not map drive ${chosen_letter}\\ (code ${map_rc}).")
+        }
+        record_mapped_letter(chosen_letter)
+        let _ = bshare.platform.WinNative.notify_drive_change(1, std.bytes.of_str("${chosen_letter}\\"))
+        bshare.library.populate_client_game_paths(mut games, chosen_letter, lib_subpath)
+        mount_note = "Local host share • ${chosen_letter}\\"
     } else {
         mount_note = "Metadata synced (NBD inactive)"
     }
 
-    let view = bshare.library.prepare_client_view_info(host_ip, bundle_json, backing_root)
-    let chosen_letter = letter.clone()
-    let map_rc = bshare.platform.WinNative.map_subst_drive(std.bytes.of_str(chosen_letter), std.bytes.of_str(view.mount_folder))
-    if (map_rc == -3) {
-        chosen_letter = bshare.win.pick_free_drive_letter(chosen_letter)
-        map_rc = bshare.platform.WinNative.map_subst_drive(std.bytes.of_str(chosen_letter), std.bytes.of_str(view.mount_folder))
-    }
-    if (map_rc != 0) {
-        bshare.library.cleanup_client_junctions(host_ip, view.library_subpath)
-        if (!local_host && nbd_active) {
+    let diag_p = bshare.win.join_win(bshare.win.get_user_data_dir(), "last_connect.log")
+    let _ = bshare.win.mkdir_all(bshare.win.get_user_data_dir())
+    let diag_txt = "host_ip=${host_ip}\r\nlocal_host=${local_host}\r\nnbd_active=${nbd_active}\r\nhas_steam_lib=${has_steam_lib}\r\nsubpath=${lib_subpath}\r\nhost_drv=${host_drv}\r\nbacking_root=${backing_root}\r\nchosen_letter=${chosen_letter}\r\nsynced=${synced_count}\r\nlinked=${linked_count}\r\ngames=${games.len()}\r\nlast_err=${last_err}\r\n"
+    let _ = bshare.win.write_file_text(diag_p, diag_txt)
+
+    if ((local_host || nbd_active) && !games.is_empty() && linked_count == 0) {
+        if (local_host) {
+            cleanup_stale_client_substs(chosen_letter)
+            bshare.library.cleanup_client_junctions(host_ip, lib_subpath)
+        } else {
             cleanup_iscsi_targets()
+            if (!stop_ev.is_empty()) {
+                let _ = bshare.platform.WinNative.open_and_signal_event(std.bytes.of_str(stop_ev))
+            }
         }
-        if (!stop_ev.is_empty()) {
-            let _ = bshare.platform.WinNative.open_and_signal_event(std.bytes.of_str(stop_ev))
-        }
-        bshare.win.unhide_lanhare_drives()
         let _ = bshare.win.send_line(sock, "BYE")
         let _ = bshare.platform.WinNative.tcp_close(sock)
-        return .Err("Windows could not map drive ${chosen_letter}\\ (code ${map_rc}).")
+        let why = if (last_err.is_empty()) { "no game folders found on '${chosen_letter}\\'" } else { last_err }
+        return .Err("Drive mounted, but no game folders were visible (${why}).")
     }
-    record_mapped_letter(chosen_letter)
-    let _ = bshare.platform.WinNative.notify_drive_change(1, std.bytes.of_str("${chosen_letter}\\"))
-    let _ = bshare.win.reg_set(bshare.protocol.REG_KEY_BSHARE, "LastHostIp", host_ip)
 
-    bshare.library.populate_client_game_paths(mut games, chosen_letter, view.library_subpath)
+    let _ = bshare.win.reg_set(bshare.protocol.REG_KEY_BSHARE, "LastHostIp", host_ip)
+    let cur_net_sig = bshare.win.net_sig_for_ip(bshare.win.list_adapters(), host_ip)
+    if (!cur_net_sig.is_empty()) {
+        let _ = bshare.win.reg_set(bshare.protocol.REG_KEY_BSHARE, "LastHostNetSig", cur_net_sig)
+    }
+    // Apply locally cached exe overrides & steamcmd mappings + pre-load already-cached Steam banners
+    let ov_map = bshare.library.load_exe_overrides()
+    let sc_map = bshare.library.load_steamcmd_cache()
+    let init_banners: Map<str, str> = Map.new()
+    for i in 0..games.len() {
+        let ov = ov_map.lookup(games[i].appid) ?? ""
+        if (!ov.is_empty()) {
+            games[i].exe_rel = ov
+        } else if (games[i].is_steam && !games[i].steam_appid.is_empty()) {
+            let sc_exe = sc_map.lookup(games[i].steam_appid) ?? ""
+            if (!sc_exe.is_empty() && sc_exe != "__NONE__" && sc_exe != "__NON_GAME__") {
+                games[i].exe_rel = sc_exe
+            }
+        }
+        if (games[i].is_steam && !games[i].steam_appid.is_empty()) {
+            let bp = bshare.library.find_cached_banner(games[i].steam_appid)
+            if (!bp.is_empty()) {
+                init_banners.insert(games[i].appid.clone(), bp)
+            }
+        }
+    }
     let drv_ok = bshare.win.is_dir("${chosen_letter}\\")
     let gcount = games.len()
-    let steam_tip = if (has_steam_lib) { " • In Steam: Settings → Storage → Add Drive → ${chosen_letter}\\" } else { "" }
-    let full_note = "${mount_note} • ${chosen_letter}\\ (${gcount} game(s))${steam_tip}"
+    let full_note = "${mount_note} • ${chosen_letter}\\ (${gcount} game(s))"
     let now_s = bshare.win.local_hms()
     let old_sock: u64 = 0
     rt_mutex.with_mutex { rt =>
@@ -1225,12 +1446,15 @@ pub fn connect_client_mode(
         rt.cli_last_pong_time = now_s.clone()
         rt.cli_drive_ok = drv_ok
         rt.cli_has_nbd = nbd_active
-        rt.cli_linked_count = view.linked_count
-        rt.cli_library_subpath = view.library_subpath
+        rt.cli_linked_count = linked_count
+        rt.cli_library_subpath = lib_subpath
         rt.cli_daemon_pid = daemon_pid
         rt.cli_stop_event = stop_ev
         rt.cli_is_local = local_host
         rt.cli_games = move games
+        rt.cli_banners = move init_banners
+        rt.cli_meta_req = true
+        rt.cli_meta_dirty = true
         rt.cli_games_dirty = true
         rt.rtt_ms = rtt
         rt.cli_last_rtt_ms = rtt
@@ -1244,7 +1468,7 @@ pub fn connect_client_mode(
             rt.reconnects = 0
             rt.proxy_healthy = false
         }
-        rt.push_log(now_s, "OK", "Joined ${host_ip} on ${chosen_letter}\\ (${gcount} games, ${view.linked_count} linked)${steam_tip}")
+        rt.push_log(now_s, "OK", "Joined ${host_ip} on ${chosen_letter}\\ (${gcount} games, ${linked_count} ready)")
     }
     if (old_sock != 0 && old_sock != sock) {
         let _ = bshare.win.send_line(old_sock, "BYE")
@@ -1292,6 +1516,12 @@ pub fn disconnect_client(rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>
         rt.reconnects = 0
         rt.proxy_healthy = false
         rt.cli_games = []
+        rt.cli_banners = Map.new()
+        rt.cli_running_pids = Map.new()
+        rt.cli_launching_appid = ""
+        rt.cli_meta_req = false
+        rt.cli_meta_busy = false
+        rt.cli_meta_dirty = true
         rt.cli_games_dirty = true
     }
 
@@ -1323,6 +1553,96 @@ pub fn disconnect_client(rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>
         rt.cli_daemon_pid = 0
         rt.cli_stop_event = ""
         rt.push_log(now_s, "INFO", "Disconnected ${letter}\\ cleanly.")
+    }
+}
+
+/// Background worker that caches SteamCMD launch EXEs and Steam header banners after connecting,
+/// keeping heartbeat pings, disconnects, and game launches completely unblocked.
+pub fn cli_meta_loop(
+    move rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+) needs { bshare.platform.WinNative } {
+    defer std.sync.Shared.release_mutex(move rt_mutex)
+    loop {
+        let stopping = false
+        let do_meta = false
+        let snap_ip = ""
+        let snap_games: Vec<bshare.steam.GameEntry> = []
+        rt_mutex.with_mutex { rt =>
+            stopping = rt.app_stopping
+            if (rt.cli_meta_req && rt.cli_connected) {
+                do_meta = true
+                rt.cli_meta_req = false
+                rt.cli_meta_busy = true
+                snap_ip = rt.cli_host_ip.clone()
+                snap_games = rt.cli_games.clone()
+            }
+        }
+        if (stopping) { break }
+        if (!do_meta) {
+            bshare.platform.WinNative.sleep_ms(180)
+            continue
+        }
+
+        let ov_map = bshare.library.load_exe_overrides()
+        for i in 0..snap_games.len() {
+            let abort = false
+            rt_mutex.with_mutex { rt =>
+                abort = rt.app_stopping || !rt.cli_connected || rt.cli_host_ip != snap_ip
+            }
+            if (abort) { break }
+            let g = snap_games[i]
+            if (!g.is_steam || g.steam_appid.is_empty()) { continue }
+            let meta = bshare.library.fetch_steamcmd_meta_and_banner(g.steam_appid, g.folder_path)
+            let has_ov = !(ov_map.lookup(g.appid) ?? "").is_empty()
+            rt_mutex.with_mutex { rt =>
+                if (!rt.app_stopping && rt.cli_connected && rt.cli_host_ip == snap_ip) {
+                    if (!meta.banner_path.is_empty()) {
+                        rt.cli_banners.insert(g.appid.clone(), meta.banner_path)
+                    }
+                    if (!has_ov && !meta.exe_rel.is_empty()) {
+                        for j in 0..rt.cli_games.len() {
+                            if (rt.cli_games[j].appid == g.appid) {
+                                rt.cli_games[j].exe_rel = meta.exe_rel.clone()
+                                break
+                            }
+                        }
+                    }
+                    rt.cli_meta_dirty = true
+                }
+            }
+        }
+
+        rt_mutex.with_mutex { rt =>
+            rt.cli_meta_busy = false
+            rt.cli_meta_dirty = true
+        }
+    }
+}
+
+/// One-shot background check against GitHub's latest release API (fails silently when offline).
+pub fn check_latest_release_once(
+    move rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+) needs { bshare.platform.WinNative } {
+    defer std.sync.Shared.release_mutex(move rt_mutex)
+    let reply = bshare.win.https_request("api.github.com", "GET", "/repos/vivekX86/LanHare/releases/latest", "")
+    if (!reply.ok || reply.status != 200 || reply.body.is_empty()) { return }
+    let cur = std.json.Cursor.new(std.bytes.of_str(reply.body))
+    let tag = try { cur.field("tag_name")?.as_str()? } catch { _ => "" }
+    if (tag.is_empty() || !bshare.protocol.is_newer_version(bshare.protocol.BSHARE_VERSION, tag)) {
+        return
+    }
+    let raw_url = try { cur.field("html_url")?.as_str()? } catch { _ => "" }
+    let safe_url = if (raw_url.starts_with("https://github.com/vivekX86/LanHare/")) {
+        raw_url
+    } else {
+        bshare.protocol.UPDATE_LATEST_URL
+    }
+    rt_mutex.with_mutex { rt =>
+        if (!rt.app_stopping) {
+            rt.update_available = true
+            rt.update_tag = tag.clone()
+            rt.update_url = safe_url.clone()
+        }
     }
 }
 

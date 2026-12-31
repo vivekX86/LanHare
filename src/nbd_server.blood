@@ -92,7 +92,7 @@ pub fn read_export_range(backing: ExportBacking, offset: u64, mut dst: [u8]) -> 
         let rem = dst.len() - pos
         if (cur < 512) {
             let n = std.num.min(rem, 512 - cur)
-            for i in 0..n { dst[pos + i] = backing.mbr_sector[cur + i] }
+            bshare.platform.WinNative.copy_bytes(mut dst, pos, backing.mbr_sector, cur, n)
             pos += n
         } else if (cur < bshare.nbd.MBR_DATA_OFFSET) {
             let n = std.num.min(rem, bshare.nbd.MBR_DATA_OFFSET - cur)
@@ -192,7 +192,7 @@ pub fn serve_client(
 
     // 3. Transmission phase
     let req_buf = Vec.filled<u8>(28, 0)
-    let tx_buf: Vec<u8> = []
+    let tx_buf = Vec.filled<u8>(1_048_592, 0) // Pre-size 1 MiB + 16B header to avoid realloc churn
     while (!stop.with { a => a.load(.Acquire) }) {
         let got = bshare.platform.WinNative.tcp_recv(sock, mut req_buf.items.slice_mut(0, 1), 1000)
         if (got == -2) { continue } // poll stop flag every 1s
@@ -248,8 +248,10 @@ pub fn serve_client(
                 if (bshare.platform.WinNative.tcp_send(sock, rpl) != 16) { break }
                 continue
             }
-            let hdr = bshare.nbd.encode_reply_header(0, req.handle)
-            for i in 0..16 { tx_buf[i] = hdr[i] }
+            let hs = tx_buf.items.slice_mut(0, 16)
+            bshare.iscsi.wr_be32(mut hs, 0, bshare.nbd.RPL_MAGIC)
+            bshare.iscsi.wr_be32(mut hs, 4, 0)
+            bshare.iscsi.wr_be64(mut hs, 8, req.handle)
             let pkt = tx_buf[0..total]
             if (bshare.platform.WinNative.tcp_send(sock, pkt) != total.to_i32()) { break }
             let _ = bytes_served.with { a => a.fetch_add(len_u, .Relaxed) }
@@ -260,4 +262,297 @@ pub fn serve_client(
         let rpl = bshare.nbd.encode_reply_header(bshare.nbd.ERR_EINVAL, req.handle)
         if (bshare.platform.WinNative.tcp_send(sock, rpl) != 16) { break }
     }
+}
+
+struct NbdWorkQueue {
+    tasks: Vec<bshare.nbd.NbdRequest> = []
+    head: u64 = 0
+    closing: bool = false
+}
+
+priv fn NbdWorkQueue.push(mut q: NbdWorkQueue, req: bshare.nbd.NbdRequest) {
+    q.tasks.push(req)
+}
+
+priv fn NbdWorkQueue.pop(mut q: NbdWorkQueue) -> Option<bshare.nbd.NbdRequest> {
+    if (q.head >= q.tasks.len()) {
+        q.tasks.clear()
+        q.head = 0
+        return .None
+    }
+    let item = q.tasks[q.head]
+    q.head += 1
+    if (q.head >= 64 && q.head * 2 >= q.tasks.len()) {
+        let kept: Vec<bshare.nbd.NbdRequest> = []
+        for i in q.head..q.tasks.len() {
+            kept.push(q.tasks[i])
+        }
+        q.tasks = move kept
+        q.head = 0
+    }
+    .Some(item)
+}
+
+priv fn nbd_send_hdr_locked(
+    sock: u64,
+    err: u32,
+    handle: u64,
+    tx_mtx: std.sync.Shared<std.sync.Mutex<bool>>,
+    q_mtx: std.sync.Shared<std.sync.Mutex<NbdWorkQueue>>,
+) -> bool needs { bshare.platform.WinNative } {
+    let ok = false
+    let rpl = bshare.nbd.encode_reply_header(err, handle)
+    tx_mtx.with_mutex { dead =>
+        if (!dead) {
+            ok = bshare.platform.WinNative.tcp_send(sock, rpl) == 16
+            if (!ok) {
+                dead = true
+                let _ = bshare.platform.WinNative.tcp_shutdown(sock)
+            }
+        }
+    }
+    if (!ok) {
+        q_mtx.with_mutex { q => q.closing = true }
+    }
+    ok
+}
+
+priv fn nbd_read_worker(
+    sock: u64,
+    work_sem: u64,
+    move backing_sh: std.sync.Shared<ExportBacking>,
+    move q_mtx: std.sync.Shared<std.sync.Mutex<NbdWorkQueue>>,
+    move tx_mtx: std.sync.Shared<std.sync.Mutex<bool>>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move bytes_served: std.sync.Shared<std.sync.Atomic<u64>>,
+    move requests_served: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { bshare.platform.WinNative } {
+    defer {
+        std.sync.Shared.release(move backing_sh)
+        std.sync.Shared.release_mutex(move q_mtx)
+        std.sync.Shared.release_mutex(move tx_mtx)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_atomic(move bytes_served)
+        std.sync.Shared.release_atomic(move requests_served)
+    }
+    let tx_buf = Vec.filled<u8>(1_048_592, 0) // 1 MiB + 16B reply header (reused across reads)
+    loop {
+        let _w = bshare.platform.WinNative.sem_wait(work_sem, 200)
+        let req_opt: Option<bshare.nbd.NbdRequest> = .None
+        let should_exit = false
+        q_mtx.with_mutex { q =>
+            req_opt = q.pop()
+            if (req_opt is .None && (q.closing || stop.with { a => a.load(.Acquire) })) {
+                should_exit = true
+            }
+        }
+        if (should_exit) { break }
+        let .Some(req) = req_opt else { continue }
+
+        if (req.cmd_type == bshare.nbd.CMD_WRITE) {
+            if (!nbd_send_hdr_locked(sock, bshare.nbd.ERR_EPERM, req.handle, tx_mtx, q_mtx)) { break }
+            continue
+        }
+        if (req.cmd_type == bshare.nbd.CMD_FLUSH) {
+            if (!nbd_send_hdr_locked(sock, 0, req.handle, tx_mtx, q_mtx)) { break }
+            continue
+        }
+        if (req.cmd_type != bshare.nbd.CMD_READ) {
+            if (!nbd_send_hdr_locked(sock, bshare.nbd.ERR_EINVAL, req.handle, tx_mtx, q_mtx)) { break }
+            continue
+        }
+
+        let len_u = req.length.to_u64()
+        let exp_sz: u64 = 0
+        backing_sh.with { b => exp_sz = b.export_size }
+        if (req.length > bshare.nbd.MAX_READ_LEN || req.offset + len_u > exp_sz) {
+            if (!nbd_send_hdr_locked(sock, bshare.nbd.ERR_EINVAL, req.handle, tx_mtx, q_mtx)) { break }
+            continue
+        }
+        let total = 16 + len_u
+        if (tx_buf.len() < total) {
+            tx_buf = Vec.filled<u8>(total, 0)
+        }
+        let io_ok = if (len_u == 0) {
+            true
+        } else {
+            let r_ok = false
+            backing_sh.with { backing =>
+                r_ok = read_export_range(backing, req.offset, mut tx_buf.items.slice_mut(16, total))
+            }
+            r_ok
+        }
+        if (!io_ok) {
+            if (!nbd_send_hdr_locked(sock, bshare.nbd.ERR_EIO, req.handle, tx_mtx, q_mtx)) { break }
+            continue
+        }
+        let hs = tx_buf.items.slice_mut(0, 16)
+        bshare.iscsi.wr_be32(mut hs, 0, bshare.nbd.RPL_MAGIC)
+        bshare.iscsi.wr_be32(mut hs, 4, 0)
+        bshare.iscsi.wr_be64(mut hs, 8, req.handle)
+        let pkt = tx_buf[0..total]
+        let sent_ok = false
+        tx_mtx.with_mutex { dead =>
+            if (!dead) {
+                sent_ok = bshare.platform.WinNative.tcp_send(sock, pkt) == total.to_i32()
+                if (!sent_ok) {
+                    dead = true
+                    let _ = bshare.platform.WinNative.tcp_shutdown(sock)
+                }
+            }
+        }
+        if (!sent_ok) {
+            q_mtx.with_mutex { q => q.closing = true }
+            bshare.platform.WinNative.sem_post(work_sem, 4)
+            break
+        }
+        let _ = bytes_served.with { a => a.fetch_add(len_u, .Relaxed) }
+        let _ = requests_served.with { a => a.fetch_add(1, .Relaxed) }
+    }
+}
+
+/// High-throughput NBD server connection handler with 4 concurrent overlapped read workers
+/// and 8 MiB socket buffers to saturate Gigabit / 2.5GbE Ethernet and fast Wi-Fi.
+pub fn serve_client_shared(
+    sock: u64,
+    move backing_sh: std.sync.Shared<ExportBacking>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move bytes_served: std.sync.Shared<std.sync.Atomic<u64>>,
+    move requests_served: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { bshare.platform.WinNative, std.tasks.Tasks } {
+    defer {
+        let _ = bshare.platform.WinNative.tcp_shutdown(sock)
+        let _ = bshare.platform.WinNative.tcp_close(sock)
+        std.sync.Shared.release(move backing_sh)
+        std.sync.Shared.release_atomic(move stop)
+        std.sync.Shared.release_atomic(move bytes_served)
+        std.sync.Shared.release_atomic(move requests_served)
+    }
+    let _ = bshare.platform.WinNative.tcp_tune(sock, 1, 2_097_152)
+    let exp_sz: u64 = 0
+    backing_sh.with { b => exp_sz = b.export_size }
+
+    // 1. Server greeting
+    let greet = bshare.nbd.encode_server_greeting()
+    if (bshare.platform.WinNative.tcp_send(sock, greet) != greet.len().to_i32()) { return }
+
+    let cflags_buf = Vec.filled<u8>(4, 0)
+    if (!bshare.win.recv_exact(sock, mut cflags_buf.items.slice_mut(0, 4), 10_000)) { return }
+    let client_flags = bshare.nbd.rd_be32(cflags_buf, 0)
+    let trans_flags = bshare.nbd.TRANS_FLAG_HAS_FLAGS | bshare.nbd.TRANS_FLAG_READ_ONLY | bshare.nbd.TRANS_FLAG_SEND_FLUSH
+
+    // 2. Option haggling
+    let go = false
+    let opt_hdr = Vec.filled<u8>(16, 0)
+    while (!stop.with { a => a.load(.Acquire) } && !go) {
+        if (!bshare.win.recv_exact(sock, mut opt_hdr.items.slice_mut(0, 16), 15_000)) { return }
+        let magic = bshare.nbd.rd_be64(opt_hdr, 0)
+        let opt = bshare.nbd.rd_be32(opt_hdr, 8)
+        let dlen = bshare.nbd.rd_be32(opt_hdr, 12)
+        if (magic != bshare.nbd.OPT_MAGIC || dlen > 65_536) { return }
+        if (dlen > 0) {
+            let skip = Vec.filled<u8>(dlen.to_u64(), 0)
+            if (!bshare.win.recv_exact(sock, mut skip.items.slice_mut(0, dlen.to_u64()), 10_000)) { return }
+        }
+        if (opt == bshare.nbd.OPT_EXPORT_NAME) {
+            let reply = std.bytes.Bytes.with_capacity(134)
+            reply.push_u64_be(exp_sz)
+            reply.push_u16_be(trans_flags)
+            if ((client_flags & 2) == 0) {
+                for _z in 0..124 { reply.push_byte(0) }
+            }
+            let raw = reply.view_of()
+            if (bshare.platform.WinNative.tcp_send(sock, raw) != raw.len().to_i32()) { return }
+            go = true
+        } else if (opt == bshare.nbd.OPT_GO || opt == bshare.nbd.OPT_INFO) {
+            let info = bshare.nbd.encode_info_export(exp_sz)
+            let rep_info = bshare.nbd.encode_opt_reply(opt, bshare.nbd.REP_INFO, info)
+            let rep_ack = bshare.nbd.encode_opt_reply(opt, bshare.nbd.REP_ACK, [])
+            if (bshare.platform.WinNative.tcp_send(sock, rep_info) != rep_info.len().to_i32()) { return }
+            if (bshare.platform.WinNative.tcp_send(sock, rep_ack) != rep_ack.len().to_i32()) { return }
+            if (opt == bshare.nbd.OPT_GO) { go = true }
+        } else if (opt == bshare.nbd.OPT_ABORT) {
+            let ack = bshare.nbd.encode_opt_reply(opt, bshare.nbd.REP_ACK, [])
+            let _ = bshare.platform.WinNative.tcp_send(sock, ack)
+            return
+        } else {
+            let err_r = bshare.nbd.encode_opt_reply(opt, bshare.nbd.REP_ERR_UNSUP, [])
+            let _ = bshare.platform.WinNative.tcp_send(sock, err_r)
+        }
+    }
+
+    // 3. Concurrent 4-worker transmission phase
+    let work_sem = bshare.platform.WinNative.sem_create(0, 4096)
+    if (work_sem == 0) { return }
+    let q_mtx = std.sync.Shared.new_mutex(NbdWorkQueue {})
+    let tx_mtx = std.sync.Shared.new_mutex(false)
+    let req_buf = Vec.filled<u8>(28, 0)
+
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _wi in 0..4 {
+            let wt = fork {
+                nbd_read_worker(
+                    sock,
+                    work_sem,
+                    backing_sh.share(),
+                    q_mtx.share(),
+                    tx_mtx.share(),
+                    stop.share(),
+                    bytes_served.share(),
+                    requests_served.share(),
+                )
+            }
+            workers.push_linear(move wt)
+        }
+
+        while (!stop.with { a => a.load(.Acquire) }) {
+            let got = bshare.platform.WinNative.tcp_recv(sock, mut req_buf.items.slice_mut(0, 1), 1000)
+            if (got == -2) {
+                let closed = false
+                q_mtx.with_mutex { q => closed = q.closing }
+                if (closed) { break }
+                continue
+            }
+            if (got <= 0) { break }
+            if (!bshare.win.recv_exact(sock, mut req_buf.items.slice_mut(1, 28), 10_000)) { break }
+
+            let .Some(req) = bshare.nbd.parse_request(req_buf) else { break }
+            if (req.magic != bshare.nbd.REQ_MAGIC || req.cmd_type == bshare.nbd.CMD_DISC) { break }
+
+            if (req.cmd_type == bshare.nbd.CMD_WRITE) {
+                let rem = req.length.to_u64()
+                let sink = Vec.filled<u8>(4096, 0)
+                let ok_drain = true
+                while (rem > 0) {
+                    let want = std.num.min(rem, 4096)
+                    if (!bshare.win.recv_exact(sock, mut sink.items.slice_mut(0, want), 10_000)) {
+                        ok_drain = false
+                        break
+                    }
+                    rem -= want
+                }
+                if (!ok_drain) { break }
+            }
+
+            let closed = false
+            q_mtx.with_mutex { q =>
+                if (q.closing) {
+                    closed = true
+                } else {
+                    q.push(req)
+                }
+            }
+            if (closed) { break }
+            bshare.platform.WinNative.sem_post(work_sem, 1)
+        }
+
+        q_mtx.with_mutex { q => q.closing = true }
+        bshare.platform.WinNative.sem_post(work_sem, 4)
+        std.Vec.drain_with(move workers) { move wt => std.tasks.Task.join_ok(move wt) }
+    }
+
+    std.sync.Shared.release_mutex(move q_mtx)
+    std.sync.Shared.release_mutex(move tx_mtx)
+    bshare.platform.WinNative.sem_close(work_sem)
 }

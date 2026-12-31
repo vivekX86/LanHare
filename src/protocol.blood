@@ -4,7 +4,8 @@ pub const CONTROL_PORT: u16 = 9000
 pub const DISCOVERY_PORT: u16 = 9001
 pub const NBD_PORT: u16 = 10809
 pub const ISCSI_PORT: u16 = 3260
-pub const BSHARE_VERSION: str = "0.1.0"
+pub const BSHARE_VERSION: str = "0.1.6"
+pub const UPDATE_LATEST_URL: str = "https://github.com/vivekX86/LanHare/releases/latest"
 pub const LANHARE_COMPAT_VERSION: str = "1.0.12"
 pub const ISCSI_TARGET_IQN: str = "iqn.2026-11.lanhare:disk"
 pub const DEFAULT_DATA_DIR: str = "C:\\Program Files (x86)\\LanHare_Data"
@@ -58,55 +59,36 @@ pub fn format_ipv4_u32(num: u32) -> str {
     "${a}.${b}.${c}.${d}"
 }
 
-/// Encodes an IPv4 address into LanHare's offline lowercase Base36 LAN room code.
-pub fn encode_lan_code(ip: str) -> Option<str> {
-    let clean = strip_port(ip)
-    let .Some(num) = parse_ipv4_u32(clean) else { return .None }
-    if (num == 0) { return .None }
-    .Some(to_base36(num.to_u64()))
-}
-
-/// Decodes a LanHare offline Base36 LAN room code (5-7 alphanumeric chars) back to IPv4.
-pub fn decode_lan_code(code: str) -> Option<str> {
-    let clean = ascii_lower(code.trim())
-    if (clean.len() < 5 || clean.len() > 7) { return .None }
-    let val: u64 = 0
-    for i in 0..clean.len() {
-        let ch = clean.byte(i)
-        let digit: u64 = 0
+priv fn parse_semver_part(s: str) -> u64 {
+    let digits = ""
+    for i in 0..s.len() {
+        let ch = s.byte(i)
         if (ch >= '0' && ch <= '9') {
-            digit = (ch - '0').to_u64()
-        } else if (ch >= 'a' && ch <= 'z') {
-            digit = (ch - 'a').to_u64() + 10
+            digits = "${digits}${s[i..(i + 1)]}"
         } else {
-            return .None
+            break
         }
-        val = val * 36 + digit
     }
-    if (val == 0 || val > 0xFFFF_FFFF) { return .None }
-    let num = val.to_u32()
-    if (((num >> 24) & 255) == 0) { return .None }
-    .Some(format_ipv4_u32(num))
+    if (digits.is_empty()) { return 0 }
+    std.num.parse_u64(digits) catch { _ => 0 }
 }
 
-priv fn to_base36(n: u64) -> str {
-    if (n == 0) { return "0" }
-    let alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
-    let rev = std.bytes.Bytes.new()
-    let cur = n
-    while (cur > 0) {
-        let rem = cur % 36
-        rev.push_byte(alphabet.byte(rem))
-        cur = cur / 36
+/// Returns true only when `candidate` (e.g. `"v0.1.7"`) is strictly newer than `current` (`"0.1.6"`).
+pub fn is_newer_version(current: str, candidate: str) -> bool {
+    let c = current.trim()
+    let n = candidate.trim()
+    if (c.starts_with("v") || c.starts_with("V")) { c = c[1..c.len()].clone() }
+    if (n.starts_with("v") || n.starts_with("V")) { n = n[1..n.len()].clone() }
+    if (c.is_empty() || n.is_empty()) { return false }
+    let c_parts = c.split(".")
+    let n_parts = n.split(".")
+    for i in 0..3 {
+        let cv: u64 = if (i < c_parts.len()) { parse_semver_part(c_parts[i]) } else { 0 }
+        let nv: u64 = if (i < n_parts.len()) { parse_semver_part(n_parts[i]) } else { 0 }
+        if (nv > cv) { return true }
+        if (nv < cv) { return false }
     }
-    let out = std.bytes.Bytes.with_capacity(rev.len())
-    let raw = rev.view_of()
-    let i = raw.len()
-    while (i > 0) {
-        i -= 1
-        out.push_byte(raw[i])
-    }
-    out.to_str() catch { _ => "0" }
+    false
 }
 
 /// Formats a LanHare-compatible HELLO handshake line.

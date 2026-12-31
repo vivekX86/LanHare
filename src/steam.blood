@@ -482,6 +482,23 @@ pub fn extract_steamcmd_launch_exe(json: str, appid: str) -> Option<str> {
     if (best_exe.is_empty()) { .None } else { .Some(best_exe) }
 }
 
+/// Extracts the English header banner asset path from `https://api.steamcmd.net/v1/info/<appid>` JSON.
+pub fn extract_steamcmd_header_path(json: str, appid: str) -> Option<str> {
+    let root = std.json.Cursor.new(std.bytes.of_str(json))
+    let raw = try {
+        root.field("data")?.field(appid)?.field("common")?.field("header_image")?.field("english")?.as_str()?
+    } catch { _ => "" }
+    let clean = raw.trim()
+    if (clean.is_empty() || clean.contains("..") || clean.contains(" ")) {
+        return .None
+    }
+    let low = bshare.protocol.ascii_lower(clean)
+    if (!(low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".png"))) {
+        return .None
+    }
+    .Some(clean.clone())
+}
+
 /// Parses a `key|value` or tab-separated `key\tvalue` override line (compatible with LanHare's `exe_overrides.txt`).
 pub fn parse_kv_line(line: str) -> Option<QuotedPair> {
     let s = line.trim()

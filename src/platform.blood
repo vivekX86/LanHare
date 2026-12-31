@@ -14,15 +14,28 @@ shareable extern service WinNative {
     fn tcp_tune(fd: u64, nodelay: i32, buf_bytes: i32) -> i32 = "bsw_tcp_tune"
     fn tcp_send(fd: u64, data: [u8]) -> i32 = "bsw_tcp_send"
     fn tcp_recv(fd: u64, mut buf: [u8], timeout_ms: i32) -> i32 = "bsw_tcp_recv"
+    fn tcp_recv_exact(fd: u64, mut buf: [u8], timeout_ms: i32) -> i32 = "bsw_tcp_recv_exact"
     fn tcp_shutdown(fd: u64) -> i32 = "bsw_tcp_shutdown"
     fn tcp_close(fd: u64) -> i32 = "bsw_tcp_close"
     fn local_port_listening(port: u16) -> i32 = "bsw_local_port_listening"
+
+    fn copy_bytes(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, count: u64) -> () = "bsw_copy_bytes"
+    fn send_iscsi_pdu(fd: u64, bhs: [u8], data: [u8]) -> i32 = "bsw_send_iscsi_pdu"
+    fn send_iscsi_data_in_and_good(fd: u64, itt: u32, edtl: u32, stat_sn: u32, exp_cmd_sn: u32, max_cmd_sn: u32, max_seg: u32, data: [u8]) -> i32 = "bsw_send_iscsi_data_in_and_good"
+
+    fn nbd_client_create(host_ip: [u8], port: u16, stop_ev: u64, cached_disk_bytes: u64) -> u64 = "bsw_nbd_client_create"
+    fn nbd_client_ensure_connected(client: u64, mut disk_bytes_out: [u64]) -> i32 = "bsw_nbd_client_ensure_connected"
+    fn nbd_client_read(client: u64, start_lba: u64, count: u32, mut out: [u8]) -> i32 = "bsw_nbd_client_read"
+    fn nbd_client_stats(client: u64, mut stats_out: [u64]) -> i32 = "bsw_nbd_client_stats"
+    fn nbd_client_reset_cache(client: u64) -> () = "bsw_nbd_client_reset_cache"
+    fn nbd_client_close(client: u64) -> () = "bsw_nbd_client_close"
 
     fn udp_open_broadcast(bind_port: u16) -> u64 = "bsw_udp_open_broadcast"
     fn udp_send_to(fd: u64, ip: [u8], port: u16, data: [u8]) -> i32 = "bsw_udp_send_to"
     fn udp_recv_from(fd: u64, mut buf: [u8], mut sender_ip_out: [u8], mut sender_ip_len: [u32], timeout_ms: i32) -> i32 = "bsw_udp_recv_from"
 
     fn https_req(host: [u8], method: [u8], path: [u8], body: [u8], mut status_out: [u32], mut resp_out: [u8]) -> i32 = "bsw_https_req"
+    fn https_get_bytes(host: [u8], path: [u8], mut status_out: [u32], mut resp_out: [u8]) -> i32 = "bsw_https_get_bytes"
     fn http_head_size(url: [u8]) -> u64 = "bsw_http_head_size"
     fn http_read_range(url: [u8], offset: u64, mut buf: [u8]) -> i32 = "bsw_http_read_range"
 
@@ -62,6 +75,7 @@ shareable extern service WinNative {
     fn clipboard_set(text: [u8]) -> i32 = "bsw_clipboard_set"
     fn open_url_or_path(target: [u8]) -> i32 = "bsw_open_url_or_path"
     fn launch_game_exe(exe_path: [u8], work_dir: [u8], steam_appid: [u8]) -> i32 = "bsw_launch_game_exe"
+    fn launch_game_exe_pid(exe_path: [u8], work_dir: [u8], steam_appid: [u8]) -> u32 = "bsw_launch_game_exe_pid"
     fn launch_detached_proxy(host_ip: [u8], overlay_dir: [u8], iqn: [u8], port: u16, stop_ev: [u8]) -> u32 = "bsw_launch_detached_proxy"
     fn is_pid_alive(pid: u32) -> i32 = "bsw_is_pid_alive"
     fn wait_pid(pid: u32, timeout_ms: u32) -> i32 = "bsw_wait_pid"
@@ -73,6 +87,12 @@ shareable extern service WinNative {
     fn event_is_signaled(handle: u64) -> i32 = "bsw_event_is_signaled"
     fn close_event(handle: u64) -> i32 = "bsw_close_event"
 
+    fn sem_create(initial_count: i32, max_count: i32) -> u64 = "bsw_sem_create"
+    fn sem_post(handle: u64, count: i32) -> () = "bsw_sem_post"
+    fn sem_wait(handle: u64, timeout_ms: u32) -> i32 = "bsw_sem_wait"
+    fn sem_close(handle: u64) -> () = "bsw_sem_close"
+
+    fn is_elevated() -> i32 = "bsw_is_elevated"
     fn run_ps_hidden(script: [u8], elevated: i32, mut out: [u8]) -> i32 = "bsw_run_ps_hidden"
     fn run_diskpart(script: [u8], mut err_out: [u8]) -> i32 = "bsw_run_diskpart"
     fn pick_folder(title: [u8], mut out: [u8]) -> i32 = "bsw_pick_folder"

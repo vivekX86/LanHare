@@ -1,23 +1,11 @@
 namespace bshare.tests
 
-test "protocol ipv4 and lan code roundtrip" {
+test "protocol ipv4 validation" {
     assert bshare.protocol.is_valid_ipv4("192.168.1.42")
     assert bshare.protocol.is_valid_ipv4("10.21.46.18:9000")
     assert bshare.protocol.is_valid_ipv4("localhost")
     assert !bshare.protocol.is_valid_ipv4("999.1.1.1")
     assert !bshare.protocol.is_valid_ipv4("not-an-ip")
-
-    let .Some(code) = bshare.protocol.encode_lan_code("192.168.1.42") else {
-        assert false
-        return
-    }
-    let .Some(decoded) = bshare.protocol.decode_lan_code(code) else {
-        assert false
-        return
-    }
-    assert decoded == "192.168.1.42"
-    assert bshare.protocol.decode_lan_code(bshare.protocol.ascii_upper(code)) == .Some("192.168.1.42")
-    assert bshare.protocol.decode_lan_code("!!") == .None
 }
 
 test "protocol control framing and base64" {
@@ -262,9 +250,11 @@ test "steam redist filter and steamcmd launch exe parser" {
     assert bshare.steam.is_steam_redistributable("999999", "Steam Linux Runtime - Soldier")
     assert !bshare.steam.is_steam_redistributable("730", "Counter-Strike 2")
 
-    let sample = "{\"data\":{\"730\":{\"common\":{\"type\":\"Game\"},\"config\":{\"launch\":{\"0\":{\"executable\":\"game/bin/win64/cs2.exe\",\"config\":{\"osarch\":\"64\",\"oslist\":\"windows\",\"realm\":\"steamglobal\"}},\"1\":{\"executable\":\"game/cs2.sh\",\"config\":{\"oslist\":\"linux\"}},\"2\":{\"executable\":\"csgo.exe\",\"type\":\"option1\",\"config\":{\"betakey\":\"demo_viewer\",\"oslist\":\"windows\"}},\"3\":{\"executable\":\"workshop.exe\",\"config\":{\"ownsdlc\":\"2279721\",\"oslist\":\"windows\"}},\"4\":{\"executable\":\"china.exe\",\"config\":{\"oslist\":\"windows\",\"realm\":\"steamchina\"}}}}}}"
+    let sample = "{\"data\":{\"730\":{\"common\":{\"type\":\"Game\",\"header_image\":{\"english\":\"162664aa5da85f418105350c5d67ca565f6c3713/header.jpg\"}},\"config\":{\"launch\":{\"0\":{\"executable\":\"game/bin/win64/cs2.exe\",\"config\":{\"osarch\":\"64\",\"oslist\":\"windows\",\"realm\":\"steamglobal\"}},\"1\":{\"executable\":\"game/cs2.sh\",\"config\":{\"oslist\":\"linux\"}},\"2\":{\"executable\":\"csgo.exe\",\"type\":\"option1\",\"config\":{\"betakey\":\"demo_viewer\",\"oslist\":\"windows\"}},\"3\":{\"executable\":\"workshop.exe\",\"config\":{\"ownsdlc\":\"2279721\",\"oslist\":\"windows\"}},\"4\":{\"executable\":\"china.exe\",\"config\":{\"oslist\":\"windows\",\"realm\":\"steamchina\"}}}}}}"
     assert !bshare.steam.is_steamcmd_non_game(sample, "730")
     assert bshare.steam.extract_steamcmd_launch_exe(sample, "730") == .Some("game\\bin\\win64\\cs2.exe")
+    assert bshare.steam.extract_steamcmd_header_path(sample, "730") == .Some("162664aa5da85f418105350c5d67ca565f6c3713/header.jpg")
+    assert bshare.steam.extract_steamcmd_header_path("{\"data\":{\"730\":{\"common\":{\"header_image\":{\"english\":\"../evil.jpg\"}}}}}", "730") == .None
 
     let tool = "{\"data\":{\"228980\":{\"common\":{\"type\":\"Tool\"}}}}"
     assert bshare.steam.is_steamcmd_non_game(tool, "228980")
@@ -273,4 +263,13 @@ test "steam redist filter and steamcmd launch exe parser" {
     let kv_tab = bshare.steam.parse_kv_line("1085660\tdestiny2launcher.exe")
     assert kv_pipe is .Some(p1) && p1.key == "730" && p1.val == "game\\bin\\win64\\cs2.exe"
     assert kv_tab is .Some(p2) && p2.key == "1085660" && p2.val == "destiny2launcher.exe"
+}
+
+test "release semver comparison" {
+    assert bshare.protocol.is_newer_version("0.1.5", "v0.1.6")
+    assert bshare.protocol.is_newer_version("0.1.9", "v0.2.0")
+    assert bshare.protocol.is_newer_version("0.1.6", "1.0.0")
+    assert !bshare.protocol.is_newer_version("0.1.6", "v0.1.6")
+    assert !bshare.protocol.is_newer_version("0.1.6", "v0.1.5")
+    assert !bshare.protocol.is_newer_version("0.1.6", "")
 }

@@ -332,6 +332,121 @@ pub fn fetch_steamcmd_exe_for_game(appid: str, game_dir: str) -> Option<str> nee
     }
 }
 
+pub struct SteamMetaResult {
+    pub exe_rel: str
+    pub banner_path: str
+    pub is_non_game: bool
+}
+
+priv fn is_valid_image_bytes(data: [u8]) -> bool {
+    if (data.len() < 512) { return false }
+    let is_jpg = data[0] == 0xFF && data[1] == 0xD8
+    let is_png = data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
+    is_jpg || is_png
+}
+
+/// Returns the cached banner file path for `appid`, or `""` if not cached locally.
+pub fn find_cached_banner(appid: str) -> str needs { bshare.platform.WinNative } {
+    if (appid.is_empty()) { return "" }
+    let fname = "${appid}.jpg"
+    let p1 = bshare.win.join_win(bshare.win.join_win(bshare.win.get_data_dir(), "banner_cache"), fname)
+    if (bshare.win.is_file(p1)) { return p1 }
+    let p2 = bshare.win.join_win(bshare.win.join_win(bshare.win.get_user_data_dir(), "banner_cache"), fname)
+    if (bshare.win.is_file(p2)) { return p2 }
+    ""
+}
+
+priv fn save_banner_bytes(appid: str, data: [u8]) -> str needs { bshare.platform.WinNative } {
+    let fname = "${appid}.jpg"
+    let d1 = bshare.win.join_win(bshare.win.get_data_dir(), "banner_cache")
+    let _ = bshare.win.mkdir_all(d1)
+    let p1 = bshare.win.join_win(d1, fname)
+    if (bshare.win.write_file_bytes(p1, data)) {
+        return p1
+    }
+    let d2 = bshare.win.join_win(bshare.win.get_user_data_dir(), "banner_cache")
+    let _ = bshare.win.mkdir_all(d2)
+    let p2 = bshare.win.join_win(d2, fname)
+    if (bshare.win.write_file_bytes(p2, data)) {
+        return p2
+    }
+    ""
+}
+
+/// Downloads and caches a Steam header banner (JPEG/PNG) using the hashed `header_rel` path from `steamcmd` when available.
+pub fn download_steam_banner(appid: str, header_rel: str) -> str needs { bshare.platform.WinNative } {
+    let existing = find_cached_banner(appid)
+    if (!existing.is_empty()) { return existing }
+    if (appid.is_empty()) { return "" }
+
+    if (!header_rel.is_empty()) {
+        let p = "/store_item_assets/steam/apps/${appid}/${header_rel}"
+        let b = bshare.win.https_get_bytes("shared.fastly.steamstatic.com", p)
+        if (is_valid_image_bytes(b)) {
+            return save_banner_bytes(appid, b)
+        }
+    }
+    let b2 = bshare.win.https_get_bytes("shared.fastly.steamstatic.com", "/store_item_assets/steam/apps/${appid}/header.jpg")
+    if (is_valid_image_bytes(b2)) {
+        return save_banner_bytes(appid, b2)
+    }
+    let b3 = bshare.win.https_get_bytes("cdn.akamai.steamstatic.com", "/steam/apps/${appid}/header.jpg")
+    if (is_valid_image_bytes(b3)) {
+        return save_banner_bytes(appid, b3)
+    }
+    ""
+}
+
+/// Fetches & caches both Windows launch executable and Steam header banner via `https://api.steamcmd.net/v1/info/<appid>`.
+pub fn fetch_steamcmd_meta_and_banner(appid: str, _game_dir: str) -> SteamMetaResult needs { bshare.platform.WinNative } {
+    if (appid.is_empty()) {
+        return SteamMetaResult { exe_rel: "", banner_path: "", is_non_game: false }
+    }
+    let cache = load_steamcmd_cache()
+    let cached_exe = cache.lookup(appid) ?? ""
+    if (cached_exe == "__NON_GAME__") {
+        return SteamMetaResult { exe_rel: "", banner_path: "", is_non_game: true }
+    }
+    let banner = find_cached_banner(appid)
+    let need_exe = cached_exe.is_empty()
+    let need_banner = banner.is_empty()
+    if (!need_exe && !need_banner) {
+        let out_exe = if (cached_exe == "__NONE__") { "" } else { cached_exe }
+        return SteamMetaResult { exe_rel: out_exe, banner_path: banner, is_non_game: false }
+    }
+
+    let header_rel = ""
+    let exe_out = if (cached_exe == "__NONE__") { "" } else { cached_exe.clone() }
+    let r = bshare.win.https_request("api.steamcmd.net", "GET", "/v1/info/${appid}", "")
+    if (r.ok && r.status >= 200 && r.status < 300 && !r.body.is_empty()) {
+        if (bshare.steam.is_steamcmd_non_game(r.body, appid)) {
+            cache.insert(appid.clone(), "__NON_GAME__")
+            let _ = save_steamcmd_cache(cache)
+            return SteamMetaResult { exe_rel: "", banner_path: "", is_non_game: true }
+        }
+        if (need_exe) {
+            match bshare.steam.extract_steamcmd_launch_exe(r.body, appid) {
+                .Some(exe_rel) => {
+                    exe_out = exe_rel.clone()
+                    cache.insert(appid.clone(), exe_rel)
+                    let _ = save_steamcmd_cache(cache)
+                }
+                .None => {
+                    cache.insert(appid.clone(), "__NONE__")
+                    let _ = save_steamcmd_cache(cache)
+                }
+            }
+        }
+        if (bshare.steam.extract_steamcmd_header_path(r.body, appid) is .Some(hr)) {
+            header_rel = hr
+        }
+    }
+    if (need_banner) {
+        banner = download_steam_banner(appid, header_rel)
+    }
+    SteamMetaResult { exe_rel: exe_out, banner_path: banner, is_non_game: false }
+}
+
 /// Fetches and caches SteamCMD launch executables for Steam games that are not yet cached.
 pub fn refresh_steamcmd_cache(games: [bshare.steam.GameEntry]) -> u64 needs { bshare.platform.WinNative } {
     let cache = load_steamcmd_cache()
@@ -706,7 +821,12 @@ pub fn parse_bundle_games(bundle_json: str) -> Vec<bshare.steam.GameEntry> {
     move out
 }
 
-pub fn launch_game(g: bshare.steam.GameEntry) -> bool needs { bshare.platform.WinNative } {
+pub struct LaunchResult {
+    pub ok: bool
+    pub pid: u32
+}
+
+pub fn launch_game_info(g: bshare.steam.GameEntry) -> LaunchResult needs { bshare.platform.WinNative } {
     if (!g.exe_rel.is_empty() && !g.folder_path.is_empty()) {
         let exe_full = if (g.exe_rel.contains(":\\")) {
             g.exe_rel
@@ -714,16 +834,38 @@ pub fn launch_game(g: bshare.steam.GameEntry) -> bool needs { bshare.platform.Wi
             bshare.win.join_win(g.folder_path, g.exe_rel)
         }
         let work_dir = parent_dir(exe_full)
-        return bshare.platform.WinNative.launch_game_exe(
+        let pid = bshare.platform.WinNative.launch_game_exe_pid(
             std.bytes.of_str(exe_full),
             std.bytes.of_str(work_dir),
             std.bytes.of_str(g.steam_appid),
-        ) == 0
+        )
+        return LaunchResult { ok: pid != 0, pid }
     }
     if (g.is_steam && !g.appid.is_empty()) {
-        return bshare.win.open_path("steam://run/${g.appid}")
+        let ok = bshare.win.open_path("steam://run/${g.appid}")
+        return LaunchResult { ok, pid: 0 }
     }
-    false
+    LaunchResult { ok: false, pid: 0 }
+}
+
+pub fn launch_game(g: bshare.steam.GameEntry) -> bool needs { bshare.platform.WinNative } {
+    launch_game_info(g).ok
+}
+
+/// Returns the first running process ID whose image resides under `game_dir`, or `0` if none.
+pub fn find_running_game_pid(game_dir: str) -> u32 needs { bshare.platform.WinNative } {
+    let clean = bshare.win.trim_trailing_sep(game_dir.trim())
+    if (clean.is_empty()) { return 0 }
+    let prefix = "${clean}\\"
+    let buf = Vec.filled<u8>(8192, 0)
+    let n = bshare.platform.WinNative.find_running_games(std.bytes.of_str(prefix), mut buf.items.slice_mut(0, 8192))
+    let json = bshare.win.read_str_from_buf(buf, n)
+    if (json.is_empty() || json == "[]") { return 0 }
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    let item_opt = try { cur.next_elem()? } catch { _ => .None }
+    let .Some(item) = item_opt else { return 0 }
+    let pid64 = try { item.field("pid")?.as_u64()? } catch { _ => 0 }
+    pid64.to_u32()
 }
 
 pub fn parent_dir(path: str) -> str {
@@ -853,8 +995,29 @@ pub fn populate_client_game_paths(mut games: Vec<bshare.steam.GameEntry>, mount_
 pub struct ClientViewResult {
     pub mount_folder: str
     pub library_subpath: str
+    pub backing_common: str
     pub synced_count: u64
     pub linked_count: u64
+    pub last_err: str
+}
+
+/// Locates the `steamapps\common` (or `common`) folder inside a mounted backing root.
+pub fn find_backing_common(backing_root: str, subpath: str) -> str needs { bshare.platform.WinNative } {
+    let clean_back = bshare.win.trim_trailing_sep(backing_root)
+    if (clean_back.is_empty()) { return "" }
+    let c1 = if (subpath.is_empty()) {
+        bshare.win.join_win(clean_back, "steamapps\\common")
+    } else {
+        bshare.win.join_win(bshare.win.join_win(clean_back, subpath), "steamapps\\common")
+    }
+    let c2 = bshare.win.join_win(clean_back, "SteamLibrary\\steamapps\\common")
+    let c3 = bshare.win.join_win(clean_back, "steamapps\\common")
+    let c4 = bshare.win.join_win(clean_back, "common")
+    if (bshare.win.is_dir(c1)) { c1 }
+    else if (bshare.win.is_dir(c2)) { c2 }
+    else if (bshare.win.is_dir(c3)) { c3 }
+    else if (bshare.win.is_dir(c4)) { c4 }
+    else { "" }
 }
 
 /// Prepares the writable client library view with patched `.vdf`/`.acf` files and safe NTFS directory junctions.
@@ -885,26 +1048,14 @@ pub fn prepare_client_view_info(host_key: str, bundle_json: str, backing_root: s
     }
 
     let clean_back = bshare.win.trim_trailing_sep(backing_root)
-    let backing_common = if (!clean_back.is_empty()) {
-        let c1 = if (subpath.is_empty()) {
-            bshare.win.join_win(clean_back, "steamapps\\common")
-        } else {
-            bshare.win.join_win(bshare.win.join_win(clean_back, subpath), "steamapps\\common")
-        }
-        let c2 = bshare.win.join_win(clean_back, "SteamLibrary\\steamapps\\common")
-        let c3 = bshare.win.join_win(clean_back, "steamapps\\common")
-        let c4 = bshare.win.join_win(clean_back, "common")
-        if (bshare.win.is_dir(c1)) { c1 }
-        else if (bshare.win.is_dir(c2)) { c2 }
-        else if (bshare.win.is_dir(c3)) { c3 }
-        else if (bshare.win.is_dir(c4)) { c4 }
-        else { "" }
-    } else {
-        ""
-    }
+    let backing_common = find_backing_common(backing_root, subpath)
 
     let synced: u64 = 0
     let linked: u64 = 0
+    let last_err = ""
+    if (has_steam && backing_common.is_empty() && !clean_back.is_empty()) {
+        last_err = "steamapps\\common not found in backing root '${clean_back}'"
+    }
     if ((try { cur.field("games")? }).ok() is .Some(games_arr)) {
         let ga = games_arr
         for _i in 0..512 {
@@ -933,9 +1084,14 @@ pub fn prepare_client_view_info(host_key: str, bundle_json: str, backing_root: s
                     let tgt = bshare.win.join_win(backing_common, installdir)
                     if (bshare.win.is_dir(tgt)) {
                         let lnk = bshare.win.join_win(common, installdir)
-                        if (bshare.platform.WinNative.create_junction(std.bytes.of_str(lnk), std.bytes.of_str(tgt)) == 0) {
+                        let jrc = bshare.platform.WinNative.create_junction(std.bytes.of_str(lnk), std.bytes.of_str(tgt))
+                        if (jrc == 0) {
                             linked += 1
+                        } else {
+                            last_err = "junction failed for '${installdir}' (rc=${jrc}, tgt='${tgt}')"
                         }
+                    } else {
+                        last_err = "game dir missing on backing volume: '${tgt}'"
                     }
                 }
             } else if (!clean_back.is_empty()) {
@@ -943,9 +1099,12 @@ pub fn prepare_client_view_info(host_key: str, bundle_json: str, backing_root: s
                 let link_name = if (installdir.is_empty() || installdir == ".") { gname } else { installdir }
                 if (!link_name.is_empty() && bshare.win.is_dir(tgt)) {
                     let lnk = bshare.win.join_win(client_dir, link_name)
-                    if (bshare.platform.WinNative.create_junction(std.bytes.of_str(lnk), std.bytes.of_str(tgt)) == 0) {
+                    let jrc = bshare.platform.WinNative.create_junction(std.bytes.of_str(lnk), std.bytes.of_str(tgt))
+                    if (jrc == 0) {
                         synced += 1
                         linked += 1
+                    } else {
+                        last_err = "junction failed for '${link_name}' (rc=${jrc}, tgt='${tgt}')"
                     }
                 }
             }
@@ -966,7 +1125,7 @@ pub fn prepare_client_view_info(host_key: str, bundle_json: str, backing_root: s
         }
     }
 
-    ClientViewResult { mount_folder: client_dir, library_subpath: subpath, synced_count: synced, linked_count: linked }
+    ClientViewResult { mount_folder: client_dir, library_subpath: subpath, backing_common, synced_count: synced, linked_count: linked, last_err }
 }
 
 pub fn prepare_client_view(host_key: str, bundle_json: str, backing_root: str) -> str needs { bshare.platform.WinNative } {

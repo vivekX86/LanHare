@@ -15,7 +15,7 @@ pub struct CowState {
     pub cow_dirty_chunks: Map<u64, u32> = Map.new()
     pub cache_order: Vec<u64> = []
     pub cache_data: Map<u64, Vec<u8>> = Map.new()
-    pub max_cache_chunks: u64 = 2048 // 128 MB RAM cache (2048 * 64 KB chunks)
+    pub max_cache_chunks: u64 = 4096 // 128 MB RAM cache (4096 * 32 KB chunks)
     pub read_bytes_total: u64 = 0
     pub write_bytes_total: u64 = 0
     pub cache_hits: u64 = 0
@@ -727,7 +727,7 @@ priv fn iscsi_read_worker(
 
         let ok = true
         let total_blocks = dsz / 512
-        if (job.lba + job.count.to_u64() > total_blocks) {
+        if (job.lba > total_blocks || job.count.to_u64() > total_blocks - job.lba) {
             ok = tx_send_check_cond(tx_mtx, job.itt, job.edtl, 0x05, 0x21, 0x00)
         } else if (fast_cli != 0 && !any_dirty && !use_http) {
             let total_bytes = job.count.to_u64() * 512
@@ -1024,6 +1024,34 @@ priv fn serve_iscsi_conn(
                 break
             }
 
+            if (op == bshare.iscsi.OP_TASK_MGT_REQ) {
+                // Handle ABORT TASK / LUN RESET cleanly instead of dropping the iSCSI session
+                let fn_code = pdu.bhs[1] & 0x7F
+                if (fn_code == 5 || fn_code == 6 || fn_code == 7) {
+                    wait_iscsi_reads_idle(q_mtx, stop_ev)
+                }
+                c.advance_sn(pdu.bhs)
+                tx_mtx.with_mutex { t => t.exp_cmd_sn = c.exp_cmd_sn }
+                let itt = bshare.iscsi.rd_be32(pdu.bhs, 16)
+                let rbhs = Vec.filled<u8>(48, 0)
+                rbhs[0] = bshare.iscsi.OP_TASK_MGT_RESP
+                rbhs[1] = 0x80
+                rbhs[2] = 0x00 // Function Complete
+                let sent_ok = false
+                tx_mtx.with_mutex { t =>
+                    let rs = rbhs.items.slice_mut(0, 48)
+                    bshare.iscsi.wr_be32(mut rs, 16, itt)
+                    bshare.iscsi.wr_be32(mut rs, 24, t.stat_sn)
+                    t.stat_sn += 1
+                    c.stat_sn = t.stat_sn
+                    bshare.iscsi.wr_be32(mut rs, 28, c.exp_cmd_sn)
+                    bshare.iscsi.wr_be32(mut rs, 32, c.exp_cmd_sn + 64)
+                    sent_ok = send_pdu(sock, rbhs, [])
+                }
+                if (!sent_ok) { break }
+                continue
+            }
+
             if (op != bshare.iscsi.OP_SCSI_CMD) { break }
             c.advance_sn(pdu.bhs)
             tx_mtx.with_mutex { t => t.exp_cmd_sn = c.exp_cmd_sn }
@@ -1160,7 +1188,7 @@ priv fn serve_iscsi_conn(
                 let dsz: u64 = 0
                 st_mutex.with_mutex { st => dsz = st.disk_bytes }
                 let total_blocks = dsz / 512
-                if (rng.lba + rng.count.to_u64() > total_blocks) {
+                if (rng.lba > total_blocks || rng.count.to_u64() > total_blocks - rng.lba) {
                     if (!tx_send_check_cond(tx_mtx, itt, edtl, 0x05, 0x21, 0x00)) { break }
                     continue
                 }
@@ -1181,7 +1209,7 @@ priv fn serve_iscsi_conn(
                         if (dop == bshare.iscsi.OP_DATA_OUT && bshare.iscsi.rd_be32(dpdu.bhs, 16) == itt) {
                             let d_off = bshare.iscsi.rd_be32(dpdu.bhs, 40).to_u64()
                             let dlen = dpdu.data.len()
-                            if (d_off + dlen > total_bytes) { ok_w = false; break }
+                            if (d_off > total_bytes || dlen > total_bytes - d_off) { ok_w = false; break }
                             if (dlen > 0) {
                                 bshare.platform.WinNative.copy_bytes(mut wbuf.items.slice_mut(0, total_bytes), d_off, dpdu.data, 0, dlen)
                             }
@@ -1245,7 +1273,7 @@ priv fn serve_iscsi_conn(
                         if (dop == bshare.iscsi.OP_DATA_OUT && bshare.iscsi.rd_be32(dpdu.bhs, 16) == itt) {
                             let d_off = bshare.iscsi.rd_be32(dpdu.bhs, 40).to_u64()
                             let dlen = dpdu.data.len()
-                            if (d_off + dlen > total_bytes) { ok_w = false; break }
+                            if (d_off > total_bytes || dlen > total_bytes - d_off) { ok_w = false; break }
                             if (dlen > 0) {
                                 bshare.platform.WinNative.copy_bytes(mut wbuf.items.slice_mut(0, total_bytes), d_off, dpdu.data, 0, dlen)
                             }

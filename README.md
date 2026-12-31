@@ -13,20 +13,18 @@ Built in [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and C 
 - **Virtual drives** — Create expanding `.VHDX` drives (MB or GB) or mount existing `.VHD`/`.VHDX` disks.
 - **Update check** — Checks the latest GitHub release on startup and notifies you if a newer version is available.
 
-## What's New (v0.1.6)
+## What's New (v0.1.7)
 
-- **Much less wasted Wi-Fi traffic & faster loads** — Fixed stale speculative prefetch piling up behind random seeks; added seek cancellation (`pf_gen`), tighter lookahead (`128 KiB → 512 KiB`), and `256 KiB` prefetch batches. Measured on the same game load:
-  - Total read amplification dropped from **`2.32×` → `1.58×`**
-  - Prefetch usefulness improved from **`41.8%` → `60.9%`**
-  - Wasted prefetched chunks evicted unused cut by **over 56%**
-  - Overall cache hit rate rose from **`39.7%` → `44.6%`** and average foreground read wait fell by **~23%**
-- **Lower network overhead** — Tuned TCP buffers from `8 MiB` → `2 MiB` (cuts Wi-Fi bufferbloat while keeping full headroom for Gigabit Ethernet).
-- **Bug fixes & stability**:
-  - Fixed iSCSI `WRITE` interleaving deadlocks and UI-thread stalls when launching games.
-  - Cleared orphaned CoW cache files so stale sectors never corrupt mounted exFAT volumes.
-  - Direct iSCSI drive mounting with clean graceful teardown when closing the window or disconnecting.
-  - Added per-request telemetry counters (`fg_bytes_requested`, `pf_bytes_fetched`, `pf_hits`, `pf_wasted_evicts`, wait times) to `proxy_stats.json`.
-  - On-demand **Scan** for Nearby PCs, same-network auto-join on the **Join** tab, hidden **More** tab for connected clients, and **Playing** status / play-icon banner overlays.
+- **`32 KiB` cache chunks + `streak >= 2` prefetch** — Aligns cache slots 1-to-1 with exFAT's `32 KiB` cluster size and waits for confirmed sequential reads before prefetching (while keeping `512 KiB` foreground / `256 KiB` prefetch batches). Measured on Destiny 2:
+  - Total read amplification dropped from **`2.32×` → `1.58×` → `1.31×`** (**`-43%`** vs original, **`-17%`** vs v0.1.6)
+  - Prefetch usefulness improved from **`41.8%` → `60.9%` → `72.1%`**
+  - Wasted evicted prefetch fell from **`1.175 GiB` → `0.728 GiB` → `0.340 GiB`** (**`-71%`** vs original)
+- **Bug & edge-case fixes**:
+  - Added iSCSI `Task Management (0x02 → 0x22)` handling so `ABORT TASK` / `LUN RESET` no longer drops the session.
+  - Replaced bounds checks in NBD and iSCSI read/write paths with overflow-safe checks.
+  - Fixed a 100% CPU spin loop in the prefetch worker when all range slots are busy.
+  - Kept draining child helper pipes in `run_hidden_capture` to prevent pipe deadlocks.
+  - Cleared `from_pf`/`fg_used` flags explicitly on cache reset and aligned VPD `0xB0` optimal granularity to `32 KiB`.
 
 ## Requirements
 
@@ -40,9 +38,9 @@ Built in [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and C 
 ```powershell
 blood check --all-errors
 blood test
-blood build --release -o bin\LanHare_v0.1.6.exe
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\embed_manifest.ps1 -ExePath bin\LanHare_v0.1.6.exe
-.\bin\LanHare_v0.1.6.exe
+blood build --release -o bin\LanHare_v0.1.7.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\embed_manifest.ps1 -ExePath bin\LanHare_v0.1.7.exe
+.\bin\LanHare_v0.1.7.exe
 ```
 
 ## License

@@ -25,7 +25,7 @@ pub struct BeaconPayload {
     pub drive: str
     pub game_count: u64 = 0
     pub nbd_active: bool = false
-    pub version: str = "0.1.0"
+    pub version: str = "0.1.7"
 }
 
 /// Serializes a host's UDP LAN discovery beacon as compact JSON.

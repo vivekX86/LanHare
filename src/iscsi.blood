@@ -1,11 +1,12 @@
 namespace bshare.iscsi
 
 pub const SECTOR_SIZE: u64 = 512
-pub const CACHE_CHUNK_SECTORS: u64 = 128 // 64 KB per cache slot
+pub const CACHE_CHUNK_SECTORS: u64 = 64 // 32 KB per cache slot (matches exFAT cluster size)
 pub const BHS_LEN: u64 = 48
 
 pub const OP_NOP_OUT: u8 = 0x00
 pub const OP_SCSI_CMD: u8 = 0x01
+pub const OP_TASK_MGT_REQ: u8 = 0x02
 pub const OP_LOGIN_REQ: u8 = 0x03
 pub const OP_TEXT_REQ: u8 = 0x04
 pub const OP_DATA_OUT: u8 = 0x05
@@ -13,6 +14,7 @@ pub const OP_LOGOUT_REQ: u8 = 0x06
 
 pub const OP_NOP_IN: u8 = 0x20
 pub const OP_SCSI_RESP: u8 = 0x21
+pub const OP_TASK_MGT_RESP: u8 = 0x22
 pub const OP_LOGIN_RESP: u8 = 0x23
 pub const OP_TEXT_RESP: u8 = 0x24
 pub const OP_DATA_IN: u8 = 0x25
@@ -187,7 +189,7 @@ pub fn build_inquiry_vpd_b0(lun_zero: bool) -> Vec<u8> {
     vpd[1] = 0xB0
     let s = vpd.items.slice_mut(0, vpd.len())
     wr_be16(mut s, 2, 60)
-    wr_be16(mut s, 6, 128)  // 64 KB granularity
+    wr_be16(mut s, 6, 64)   // 32 KB granularity (matches exFAT & cache chunks)
     wr_be32(mut s, 8, 4096) // 2 MB max transfer
     wr_be32(mut s, 12, 1024) // 512 KB optimal transfer
     move vpd

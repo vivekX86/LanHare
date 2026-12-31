@@ -708,12 +708,12 @@ int32_t bsw_send_iscsi_data_in_and_good(
 // Pipelined NBD Client (Dedicated RX thread + 2 Prefetchers + 256 MB LRU Cache)
 // =============================================================================
 
-#define BSW_NBD_CHUNK_SECTORS 128ULL
-#define BSW_NBD_CHUNK_BYTES   65536U
-#define BSW_NBD_CACHE_CAP     4096U
-#define BSW_NBD_HASH_BUCKETS  8192U
-#define BSW_NBD_BATCH_MAX     8U      // 512 KiB coalesced foreground NBD reads (saturates Wi-Fi & GbE)
-#define BSW_NBD_PF_BATCH_MAX  4U      // 256 KiB prefetch chunks (limits wasted lookahead on seeks)
+#define BSW_NBD_CHUNK_SECTORS 64ULL   // 32 KiB (matches exFAT cluster size)
+#define BSW_NBD_CHUNK_BYTES   32768U
+#define BSW_NBD_CACHE_CAP     8192U   // 256 MiB RAM cache (8192 * 32 KiB)
+#define BSW_NBD_HASH_BUCKETS  16384U
+#define BSW_NBD_BATCH_MAX     16U     // 512 KiB coalesced foreground NBD reads (saturates Wi-Fi & GbE)
+#define BSW_NBD_PF_BATCH_MAX  8U      // 256 KiB prefetch chunks (limits wasted lookahead on seeks)
 #define BSW_NBD_MAX_INFLIGHT  64U
 #define BSW_NBD_MAX_PF_Q      3U
 #define BSW_NBD_MAX_RANGES    64U
@@ -986,6 +986,8 @@ static void nbd_cache_clear_locked(BswNbdClient *c) {
     for (int i = 0; i < c->slot_used; ++i) {
         c->slots[i].in_use = 0;
         c->slots[i].valid_len = 0;
+        c->slots[i].from_pf = 0;
+        c->slots[i].fg_used = 0;
         c->slots[i].lru_prev = -1;
         c->slots[i].lru_next = -1;
         c->slots[i].hash_next = -1;
@@ -1034,13 +1036,13 @@ static void nbd_release_range(BswNbdClient *c, int slot) {
 }
 
 static void nbd_enqueue_prefetch_locked(BswNbdClient *c, uint64_t next_chunk, int streak) {
-    if (streak < 1) return;
+    if (streak < 2) return; // Require confirmed sequential progression before prefetching
     if (c->disk_bytes < 512ULL) return;
     if (c->last_fail_ms != 0 && GetTickCount64() - c->last_fail_ms < 1500ULL) return;
     uint64_t total_chunks = ((c->disk_bytes / 512ULL) + BSW_NBD_CHUNK_SECTORS - 1ULL) / BSW_NBD_CHUNK_SECTORS;
     if (next_chunk >= total_chunks) return;
 
-    uint64_t ahead = (streak <= 1) ? 2ULL : (streak == 2) ? 4ULL : (streak <= 4) ? 6ULL : 8ULL; // 128 KiB -> 512 KiB cap
+    uint64_t ahead = (streak == 2) ? 4ULL : (streak == 3) ? 8ULL : (streak <= 5) ? 12ULL : 16ULL; // 128 KiB -> 512 KiB (32 KiB chunks)
     uint64_t target_end = next_chunk + ahead;
     if (target_end > total_chunks) target_end = total_chunks;
 
@@ -1565,7 +1567,12 @@ static DWORD WINAPI nbd_prefetch_thread_proc(LPVOID param) {
                     ++cur;
                     ++run_cnt;
                 }
-                if (run_cnt > 0) rslot = nbd_claim_range_locked(c, run_start, run_cnt);
+                if (run_cnt > 0) {
+                    rslot = nbd_claim_range_locked(c, run_start, run_cnt);
+                    if (rslot < 0) {
+                        SleepConditionVariableSRW(&c->cache_cv, &c->cache_mtx, 20U, 0);
+                    }
+                }
             }
             ReleaseSRWLockExclusive(&c->cache_mtx);
             if (run_cnt == 0 || rslot < 0) continue;
@@ -1610,9 +1617,9 @@ uint64_t bsw_nbd_client_create(const uint8_t *host_ip, size_t ip_len, uint16_t p
     memset(&ms, 0, sizeof(ms));
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys >= (8ULL * 1024ULL * 1024ULL * 1024ULL)) {
-        c->max_cache_chunks = (int)BSW_NBD_CACHE_CAP; // 256 MiB cache on >= 8 GB RAM systems
+        c->max_cache_chunks = (int)BSW_NBD_CACHE_CAP; // 256 MiB cache on >= 8 GB RAM systems (8192 * 32 KiB)
     } else {
-        c->max_cache_chunks = 2048; // 128 MiB cache fallback
+        c->max_cache_chunks = 4096; // 128 MiB cache fallback (4096 * 32 KiB)
     }
     for (uint32_t i = 0; i < BSW_NBD_HASH_BUCKETS; ++i) c->buckets[i] = -1;
     InitializeSRWLock(&c->conn_mtx);
@@ -1699,18 +1706,17 @@ int32_t bsw_nbd_client_read(uint64_t client, uint64_t start_lba, uint32_t count,
                 adj_prev) {
                 if (c->seq_streak < 16) c->seq_streak++;
             } else {
-                // Non-sequential jump: always cancel stale queued/in-flight prefetch
+                // Non-sequential jump: always cancel stale queued/in-flight prefetch and wait for streak >= 2
                 if (c->pf_cnt > 0) c->pf_dropped_seek += (uint64_t)c->pf_cnt;
                 c->prefetch_watermark = 0;
                 c->pf_head = 0;
                 c->pf_tail = 0;
                 c->pf_cnt = 0;
                 c->pf_gen++;
-                // Only probe ahead on a large (>= 512 KiB) read; smaller random reads wait for a 2nd adjacent read
-                c->seq_streak = (count >= 1024U) ? 1 : 0;
+                c->seq_streak = 0;
             }
             c->last_read_end_lba = start_lba + (uint64_t)count;
-            if (c->seq_streak > 0) {
+            if (c->seq_streak >= 2) {
                 nbd_enqueue_prefetch_locked(c, c1 + 1ULL, c->seq_streak);
             }
         }
@@ -3360,16 +3366,14 @@ static int run_hidden_capture(wchar_t *cmdline, uint8_t *out, size_t out_len, DW
     }
 
     size_t pos = 0;
-    if (out && out_len > 0) {
-        DWORD rd = 0;
-        uint8_t tmp[1024];
-        while (ReadFile(hRead, tmp, sizeof(tmp), &rd, NULL) && rd > 0) {
+    DWORD rd = 0;
+    uint8_t tmp[1024];
+    while (ReadFile(hRead, tmp, sizeof(tmp), &rd, NULL) && rd > 0) {
+        if (out && out_len > 0 && pos < out_len) {
             size_t room = out_len - pos;
             size_t copy = (rd < room) ? rd : room;
-            if (copy > 0) {
-                memcpy(out + pos, tmp, copy);
-                pos += copy;
-            }
+            memcpy(out + pos, tmp, copy);
+            pos += copy;
         }
     }
     WaitForSingleObject(pi.hProcess, 60000);

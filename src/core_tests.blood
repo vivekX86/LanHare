@@ -269,7 +269,13 @@ test "release semver comparison" {
     assert bshare.protocol.is_newer_version("0.1.5", "v0.1.6")
     assert bshare.protocol.is_newer_version("0.1.9", "v0.2.0")
     assert bshare.protocol.is_newer_version("0.1.6", "1.0.0")
-    assert !bshare.protocol.is_newer_version("0.1.6", "v0.1.6")
-    assert !bshare.protocol.is_newer_version("0.1.6", "v0.1.5")
-    assert !bshare.protocol.is_newer_version("0.1.6", "")
+    assert !bshare.protocol.is_newer_version("0.1.7", "v0.1.7")
+    assert !bshare.protocol.is_newer_version("0.1.7", "v0.1.6")
+    assert !bshare.protocol.is_newer_version("0.1.7", "")
+}
+
+test "iscsi cache chunk alignment and task management opcodes" {
+    assert bshare.iscsi.CACHE_CHUNK_SECTORS == bshare.exfat.SECTORS_PER_CLUSTER.to_u64()
+    assert bshare.iscsi.OP_TASK_MGT_REQ == 0x02
+    assert bshare.iscsi.OP_TASK_MGT_RESP == 0x22
 }

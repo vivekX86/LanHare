@@ -229,7 +229,7 @@ pub fn serve_client(
 
         if (req.cmd_type == bshare.nbd.CMD_READ) {
             let len_u = req.length.to_u64()
-            if (req.length > bshare.nbd.MAX_READ_LEN || req.offset + len_u > backing.export_size) {
+            if (req.length > bshare.nbd.MAX_READ_LEN || req.offset > backing.export_size || len_u > backing.export_size - req.offset) {
                 let rpl = bshare.nbd.encode_reply_header(bshare.nbd.ERR_EINVAL, req.handle)
                 if (bshare.platform.WinNative.tcp_send(sock, rpl) != 16) { break }
                 continue
@@ -365,7 +365,7 @@ priv fn nbd_read_worker(
         let len_u = req.length.to_u64()
         let exp_sz: u64 = 0
         backing_sh.with { b => exp_sz = b.export_size }
-        if (req.length > bshare.nbd.MAX_READ_LEN || req.offset + len_u > exp_sz) {
+        if (req.length > bshare.nbd.MAX_READ_LEN || req.offset > exp_sz || len_u > exp_sz - req.offset) {
             if (!nbd_send_hdr_locked(sock, bshare.nbd.ERR_EINVAL, req.handle, tx_mtx, q_mtx)) { break }
             continue
         }

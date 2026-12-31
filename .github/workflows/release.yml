@@ -70,54 +70,12 @@ jobs:
           $out = "bin\${{ steps.ver.outputs.exe_name }}"
           blood build --release -o $out
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\embed_manifest.ps1 -ExePath $out
+          $hash = (Get-FileHash -Path $out -Algorithm SHA256).Hash.ToLower()
+          "$hash  ${{ steps.ver.outputs.exe_name }}" | Out-File -FilePath "bin\SHA256SUMS.txt" -Encoding ascii
           Get-Item $out | Select-Object Name, Length
-
-      - name: Upload unsigned artifact
-        id: upload_unsigned
-        uses: actions/upload-artifact@v4
-        with:
-          name: lanhare-unsigned
-          path: bin/${{ steps.ver.outputs.exe_name }}
-
-      - name: Check if SignPath is configured
-        id: signpath_cfg
-        shell: pwsh
-        env:
-          SP_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SP_ORG: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
-        run: |
-          $ready = ($env:GITHUB_REF -like "refs/tags/v*") -and (-not [string]::IsNullOrWhiteSpace($env:SP_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SP_ORG))
-          "enabled=$($ready.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
-      - name: Sign release binary with SignPath.io
-        if: steps.signpath_cfg.outputs.enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: lanhare
-          signing-policy-slug: release-signing
-          github-artifact-id: ${{ steps.upload_unsigned.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: ./signed-artifacts
-
-      - name: Stage final binary & SHA256
-        shell: pwsh
-        run: |
-          $exeName = "${{ steps.ver.outputs.exe_name }}"
-          $target = "bin\$exeName"
-          if (Test-Path ".\signed-artifacts") {
-            $signed = Get-ChildItem -Path ".\signed-artifacts" -Filter $exeName -Recurse | Select-Object -First 1
-            if ($signed) {
-              Copy-Item -Path $signed.FullName -Destination $target -Force
-              Write-Host "Using SignPath-signed binary: $($signed.FullName)"
-            }
-          }
-          $hash = (Get-FileHash -Path $target -Algorithm SHA256).Hash.ToLower()
-          "$hash  $exeName" | Out-File -FilePath "bin\SHA256SUMS.txt" -Encoding ascii
           Get-Content "bin\SHA256SUMS.txt"
 
-      - name: Upload final release artifact
+      - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
           name: LanHare-v${{ steps.ver.outputs.version }}

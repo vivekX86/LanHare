@@ -237,6 +237,70 @@ pub fn steamcmd_cache_path() -> str needs { bshare.platform.WinNative } {
     bshare.win.join_win(bshare.win.get_data_dir(), "steamcmd_cache.txt")
 }
 
+pub fn game_meta_overrides_path() -> str needs { bshare.platform.WinNative } {
+    bshare.win.join_win(bshare.win.get_data_dir(), "game_meta_overrides.txt")
+}
+
+priv fn load_meta_overrides_into(path: str, mut m: Map<str, bshare.steam.GameMetaOverride>) needs { bshare.platform.WinNative } {
+    let txt = bshare.win.read_file_text(path)
+    if (txt.is_empty()) { return }
+    let lines = txt.lines()
+    for i in 0..lines.len() {
+        if (bshare.steam.parse_meta_override_line(lines[i]) is .Some(ov)) {
+            m.insert(ov.appid.clone(), ov)
+        }
+    }
+}
+
+pub fn load_game_meta_overrides() -> Map<str, bshare.steam.GameMetaOverride> needs { bshare.platform.WinNative } {
+    let m: Map<str, bshare.steam.GameMetaOverride> = Map.new()
+    load_meta_overrides_into(game_meta_overrides_path(), mut m)
+    load_meta_overrides_into(bshare.win.join_win(bshare.win.get_user_data_dir(), "game_meta_overrides.txt"), mut m)
+    move m
+}
+
+pub fn save_game_meta_override(appid: str, display_name: str, steam_appid: str) -> bool needs { bshare.platform.WinNative } {
+    let clean_id = bshare.steam.sanitize_tsv_field(appid)
+    if (clean_id.is_empty()) { return false }
+    let clean_name = bshare.steam.sanitize_tsv_field(display_name)
+    let clean_sid = bshare.steam.sanitize_tsv_field(steam_appid)
+    let m = load_game_meta_overrides()
+    m.insert(clean_id.clone(), bshare.steam.GameMetaOverride {
+        appid: clean_id,
+        name: clean_name,
+        steam_appid: clean_sid,
+    })
+    let out = std.bytes.Bytes.new()
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if (m.lookup(k) is .Some(ov)) {
+            if (!ov.name.is_empty() || !ov.steam_appid.is_empty()) {
+                out.push_str(ov.appid)
+                out.push_byte('\t')
+                out.push_str(ov.name)
+                out.push_byte('\t')
+                out.push_str(ov.steam_appid)
+                out.push_str("\r\n")
+            }
+        }
+    }
+    write_config_bytes("game_meta_overrides.txt", out.view_of())
+}
+
+/// Searches Steam Store for matching game names and AppIDs (returns up to 5 suggestions).
+pub fn search_steam_games(query: str) -> Vec<bshare.steam.SteamSearchHit> needs { bshare.platform.WinNative } {
+    let clean = query.trim()
+    if (clean.is_empty()) { return [] }
+    let enc = bshare.steam.url_encode_query(clean)
+    if (enc.is_empty()) { return [] }
+    let r = bshare.win.https_request("store.steampowered.com", "GET", "/api/storesearch/?term=${enc}&l=english&cc=US", "")
+    if (!r.ok || r.status < 200 || r.status >= 300 || r.body.is_empty()) {
+        return []
+    }
+    bshare.steam.parse_steam_store_search(r.body)
+}
+
 priv fn load_kv_into(path: str, mut m: Map<str, str>) needs { bshare.platform.WinNative } {
     let txt = bshare.win.read_file_text(path)
     if (txt.is_empty()) { return }
@@ -462,6 +526,57 @@ pub fn refresh_steamcmd_cache(games: [bshare.steam.GameEntry]) -> u64 needs { bs
     updated
 }
 
+pub fn load_excluded_games() -> Map<str, bool> needs { bshare.platform.WinNative } {
+    let m: Map<str, bool> = Map.new()
+    let paths = [excluded_games_path(), bshare.win.join_win(bshare.win.get_user_data_dir(), "excluded_games.txt")]
+    for pi in 0..paths.len() {
+        let txt = bshare.win.read_file_text(paths[pi])
+        if (txt.is_empty()) { continue }
+        let lines = txt.lines()
+        for i in 0..lines.len() {
+            let id = bshare.steam.strip_bom(lines[i]).trim()
+            if (!id.is_empty()) {
+                m.insert(id, true)
+            }
+        }
+    }
+    move m
+}
+
+pub fn save_excluded_game(appid: str) -> bool needs { bshare.platform.WinNative } {
+    let id = bshare.steam.sanitize_tsv_field(appid)
+    if (id.is_empty()) { return false }
+    let m = load_excluded_games()
+    m.insert(id, true)
+    let out = std.bytes.Bytes.new()
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        out.push_str(keys[i])
+        out.push_str("\r\n")
+    }
+    write_config_bytes("excluded_games.txt", out.view_of())
+}
+
+pub fn remove_excluded_game(appid: str) -> bool needs { bshare.platform.WinNative } {
+    let id = bshare.steam.sanitize_tsv_field(appid)
+    if (id.is_empty()) { return false }
+    let m = load_excluded_games()
+    let out = std.bytes.Bytes.new()
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if (k != id) {
+            out.push_str(k)
+            out.push_str("\r\n")
+        }
+    }
+    write_config_bytes("excluded_games.txt", out.view_of())
+}
+
+pub fn clear_excluded_games() -> bool needs { bshare.platform.WinNative } {
+    write_config_bytes("excluded_games.txt", std.bytes.of_str(""))
+}
+
 pub fn load_exe_overrides() -> Map<str, str> needs { bshare.platform.WinNative } {
     let m: Map<str, str> = Map.new()
     load_kv_into(exe_overrides_path(), mut m)
@@ -513,6 +628,7 @@ pub fn load_custom_games() -> Vec<bshare.steam.GameEntry> needs { bshare.platfor
             is_steam: false,
             is_custom: true,
             running: false,
+            hidden: false,
         })
     }
     move out
@@ -524,7 +640,7 @@ pub fn save_custom_games(games: [bshare.steam.GameEntry]) -> bool needs { bshare
     bshare.win.write_file_text(custom_games_path(), json)
 }
 
-priv fn append_steamapps_games(steamapps_dir: str, overrides: Map<str, str>, steam_cache: Map<str, str>, mut out: Vec<bshare.steam.GameEntry>, mut seen_appids: Vec<str>) needs { bshare.platform.WinNative } {
+priv fn append_steamapps_games(steamapps_dir: str, overrides: Map<str, str>, meta_ov: Map<str, bshare.steam.GameMetaOverride>, excluded: Map<str, bool>, include_hidden: bool, steam_cache: Map<str, str>, mut out: Vec<bshare.steam.GameEntry>, mut seen_appids: Vec<str>) needs { bshare.platform.WinNative } {
     if (!bshare.win.is_dir(steamapps_dir)) { return }
     let items = bshare.win.list_dir(steamapps_dir)
     for i in 0..items.len() {
@@ -535,6 +651,8 @@ priv fn append_steamapps_games(steamapps_dir: str, overrides: Map<str, str>, ste
         let content = bshare.win.read_file_text(full_acf)
         if (bshare.steam.parse_appmanifest(content) is .Some(g)) {
             if (bshare.steam.is_steam_redistributable(g.appid, g.name)) { continue }
+            let is_hidden = excluded.contains(g.appid)
+            if (is_hidden && !include_hidden) { continue }
             let cached = steam_cache.lookup(g.appid) ?? ""
             if (cached == "__NON_GAME__") { continue }
             let dup = false
@@ -547,9 +665,18 @@ priv fn append_steamapps_games(steamapps_dir: str, overrides: Map<str, str>, ste
             if (dup) { continue }
             seen_appids.push(g.appid.clone())
             let game_dir = bshare.win.join_win(bshare.win.join_win(steamapps_dir, "common"), g.installdir)
+            let name = g.name
+            let steam_appid = g.steam_appid
+            if (meta_ov.lookup(g.appid) is .Some(mov)) {
+                if (!mov.name.is_empty()) { name = mov.name }
+                if (!mov.steam_appid.is_empty()) { steam_appid = mov.steam_appid }
+            }
+            let sc_exe = steam_cache.lookup(steam_appid) ?? ""
             let ov = overrides.lookup(g.appid) ?? ""
             let exe_rel = if (!ov.is_empty()) {
                 ov
+            } else if (!sc_exe.is_empty() && sc_exe != "__NONE__" && sc_exe != "__NON_GAME__") {
+                sc_exe
             } else if (!cached.is_empty() && cached != "__NONE__") {
                 cached
             } else {
@@ -557,8 +684,8 @@ priv fn append_steamapps_games(steamapps_dir: str, overrides: Map<str, str>, ste
             }
             out.push(bshare.steam.GameEntry {
                 appid: g.appid,
-                steam_appid: g.steam_appid,
-                name: g.name,
+                steam_appid,
+                name,
                 installdir: g.installdir,
                 size_bytes: g.size_bytes,
                 size_str: g.size_str,
@@ -567,6 +694,7 @@ priv fn append_steamapps_games(steamapps_dir: str, overrides: Map<str, str>, ste
                 is_steam: true,
                 is_custom: false,
                 running: false,
+                hidden: is_hidden,
             })
         }
     }
@@ -574,16 +702,23 @@ priv fn append_steamapps_games(steamapps_dir: str, overrides: Map<str, str>, ste
 
 /// Scans Steam games in `target_dir` plus non-Steam game folders and user-added custom games.
 /// Strictly scoped to `target_dir` (never scans C:\Program Files Steam for LAN sharing).
+/// Hidden games are omitted from client bundles; pass `include_hidden = true` for the host UI.
 pub fn scan_all_games(target_dir: str) -> Vec<bshare.steam.GameEntry> needs { bshare.platform.WinNative } {
+    scan_all_games_ex(target_dir, false)
+}
+
+pub fn scan_all_games_ex(target_dir: str, include_hidden: bool) -> Vec<bshare.steam.GameEntry> needs { bshare.platform.WinNative } {
     let out: Vec<bshare.steam.GameEntry> = []
     let seen_appids: Vec<str> = []
     let overrides = load_exe_overrides()
+    let meta_ov = load_game_meta_overrides()
+    let excluded = load_excluded_games()
     let steam_cache = load_steamcmd_cache()
 
     if (!target_dir.is_empty() && bshare.win.is_dir(target_dir)) {
         let loc = find_steam_library(target_dir)
         if (loc.found) {
-            append_steamapps_games(loc.steamapps_dir, overrides, steam_cache, mut out, mut seen_appids)
+            append_steamapps_games(loc.steamapps_dir, overrides, meta_ov, excluded, include_hidden, steam_cache, mut out, mut seen_appids)
         }
 
         // Non-Steam game subfolders directly inside `target_dir`
@@ -592,16 +727,39 @@ pub fn scan_all_games(target_dir: str) -> Vec<bshare.steam.GameEntry> needs { bs
             let e = entries[i]
             if (!e.is_dir || e.is_reparse || bshare.steam.should_skip_nonsteam_subdir(e.name)) { continue }
             let sub = bshare.win.join_win(target_dir, e.name)
-            let exe = detect_main_exe(sub, 0)
-            if (exe.is_empty()) { continue }
             let id = bshare.steam.make_dir_appid(e.name)
+            let is_hidden = excluded.contains(id)
+            if (is_hidden && !include_hidden) { continue }
             let ov = overrides.lookup(id) ?? ""
-            let chosen_exe = if (!ov.is_empty()) { ov } else { exe }
+            let mov_opt = meta_ov.lookup(id)
+            let detected_exe = detect_main_exe(sub, 0)
+            if (detected_exe.is_empty() && ov.is_empty() && mov_opt.is_none()) { continue }
+
+            let name = e.name.clone()
+            let steam_appid = ""
+            if (mov_opt is .Some(mov)) {
+                if (!mov.name.is_empty()) { name = mov.name }
+                if (!mov.steam_appid.is_empty()) { steam_appid = mov.steam_appid }
+            }
+            let sc_exe = if (!steam_appid.is_empty()) {
+                steam_cache.lookup(steam_appid) ?? ""
+            } else {
+                ""
+            }
+            let chosen_exe = if (!ov.is_empty()) {
+                ov
+            } else if (!detected_exe.is_empty()) {
+                detected_exe
+            } else if (!sc_exe.is_empty() && sc_exe != "__NONE__" && sc_exe != "__NON_GAME__") {
+                sc_exe
+            } else {
+                ""
+            }
             let sz = folder_bytes_capped(sub, 350)
             out.push(bshare.steam.GameEntry {
                 appid: id,
-                steam_appid: "",
-                name: e.name.clone(),
+                steam_appid,
+                name,
                 installdir: e.name.clone(),
                 size_bytes: sz,
                 size_str: bshare.protocol.format_bytes(sz),
@@ -610,6 +768,7 @@ pub fn scan_all_games(target_dir: str) -> Vec<bshare.steam.GameEntry> needs { bs
                 is_steam: false,
                 is_custom: false,
                 running: false,
+                hidden: is_hidden,
             })
         }
     }
@@ -618,9 +777,16 @@ pub fn scan_all_games(target_dir: str) -> Vec<bshare.steam.GameEntry> needs { bs
     let custom = load_custom_games()
     for i in 0..custom.len() {
         let cg = custom[i].clone()
+        let is_hidden = excluded.contains(cg.appid)
+        if (is_hidden && !include_hidden) { continue }
+        cg.hidden = is_hidden
         let ov = overrides.lookup(cg.appid) ?? ""
         if (!ov.is_empty()) {
             cg.exe_rel = ov
+        }
+        if (meta_ov.lookup(cg.appid) is .Some(mov)) {
+            if (!mov.name.is_empty()) { cg.name = mov.name }
+            if (!mov.steam_appid.is_empty()) { cg.steam_appid = mov.steam_appid }
         }
         out.push(move cg)
     }
@@ -634,9 +800,11 @@ pub fn scan_local_steam_games(steam_dirs: [DetectedSteamDir]) -> Vec<bshare.stea
     let out: Vec<bshare.steam.GameEntry> = []
     let seen_appids: Vec<str> = []
     let overrides = load_exe_overrides()
+    let meta_ov = load_game_meta_overrides()
+    let excluded = load_excluded_games()
     let steam_cache = load_steamcmd_cache()
     for i in 0..steam_dirs.len() {
-        append_steamapps_games(steam_dirs[i].steamapps_dir, overrides, steam_cache, mut out, mut seen_appids)
+        append_steamapps_games(steam_dirs[i].steamapps_dir, overrides, meta_ov, excluded, false, steam_cache, mut out, mut seen_appids)
     }
     let custom = load_custom_games()
     for i in 0..custom.len() {
@@ -644,6 +812,10 @@ pub fn scan_local_steam_games(steam_dirs: [DetectedSteamDir]) -> Vec<bshare.stea
         let ov = overrides.lookup(cg.appid) ?? ""
         if (!ov.is_empty()) {
             cg.exe_rel = ov
+        }
+        if (meta_ov.lookup(cg.appid) is .Some(mov)) {
+            if (!mov.name.is_empty()) { cg.name = mov.name }
+            if (!mov.steam_appid.is_empty()) { cg.steam_appid = mov.steam_appid }
         }
         out.push(move cg)
     }
@@ -678,15 +850,7 @@ pub fn detect_main_exe(dir: str, depth: i32) -> str needs { bshare.platform.WinN
     for i in 0..items.len() {
         let it = items[i]
         if (it.is_dir || it.is_reparse) { continue }
-        let low = bshare.protocol.ascii_lower(it.name)
-        if (!low.ends_with(".exe")) { continue }
-        if (low.contains("unins") || low.contains("crash") || low.contains("unity") ||
-            low.contains("vcredist") || low.contains("dxsetup") || low.contains("setup") ||
-            low.contains("updater") || low.contains("helper") || low.contains("redist") ||
-            low.contains("crs-handler") || low.contains("crs-") || low.contains("bugreport") ||
-            low.contains("errorhandler") || low.contains("crashpad")) {
-            continue
-        }
+        if (bshare.steam.is_ignored_game_exe(it.name)) { continue }
         if (it.size > best_sz) {
             best_sz = it.size
             best = it.name.clone()
@@ -695,7 +859,7 @@ pub fn detect_main_exe(dir: str, depth: i32) -> str needs { bshare.platform.WinN
     if (!best.is_empty()) { return best }
     for i in 0..items.len() {
         let it = items[i]
-        if (!it.is_dir || it.is_reparse) { continue }
+        if (!it.is_dir || it.is_reparse || bshare.steam.should_skip_exe_scan_subdir(it.name)) { continue }
         let sub_best = detect_main_exe(bshare.win.join_win(dir, it.name), depth + 1)
         if (!sub_best.is_empty()) {
             return "${it.name}\\${sub_best}"
@@ -815,6 +979,7 @@ pub fn parse_bundle_games(bundle_json: str) -> Vec<bshare.steam.GameEntry> {
                 is_steam,
                 is_custom: false,
                 running: false,
+                hidden: false,
             })
         }
     }

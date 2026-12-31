@@ -24,7 +24,32 @@ pub struct ExportBacking {
     pub status_msg: str
 }
 
+/// Returns `true` if `drive_or_path` is a physical SSD/partition root that needs user confirmation before sharing.
+pub fn needs_physical_drive_confirm(drive_or_path: str) -> bool needs { bshare.platform.WinNative } {
+    let target = drive_or_path.trim()
+    if (!is_drive_root(target)) { return false }
+    let first_ch = target[0..1].clone()
+    let letter = bshare.protocol.ascii_upper(first_ch)
+    let sz_arr = Vec.filled<u64>(1, 0)
+    let err_arr = Vec.filled<i32>(1, 0)
+    let h = bshare.platform.WinNative.open_raw_vhd_volume(
+        std.bytes.of_str(letter),
+        0,
+        mut sz_arr.items.slice_mut(0, 1),
+        mut err_arr.items.slice_mut(0, 1),
+    )
+    if (h != 0) {
+        let _ = bshare.platform.WinNative.file_close(h)
+        return false
+    }
+    err_arr[0] == 5
+}
+
 pub fn open_export(bind_ip: str, drive_or_path: str) -> Result<ExportBacking, str> needs { bshare.platform.WinNative } {
+    open_export_ex(bind_ip, drive_or_path, false)
+}
+
+pub fn open_export_ex(bind_ip: str, drive_or_path: str, allow_physical: bool) -> Result<ExportBacking, str> needs { bshare.platform.WinNative } {
     let target = drive_or_path.trim()
     if (target.is_empty()) {
         return .Err("Select a game folder or Virtual Disk (.vhdx) to share.")
@@ -35,8 +60,10 @@ pub fn open_export(bind_ip: str, drive_or_path: str) -> Result<ExportBacking, st
         let letter = bshare.protocol.ascii_upper(first_ch)
         let sz_arr = Vec.filled<u64>(1, 0)
         let err_arr = Vec.filled<i32>(1, 0)
+        let allow_flag: i32 = if (allow_physical) { 1 } else { 0 }
         let h = bshare.platform.WinNative.open_raw_vhd_volume(
             std.bytes.of_str(letter),
+            allow_flag,
             mut sz_arr.items.slice_mut(0, 1),
             mut err_arr.items.slice_mut(0, 1),
         )
@@ -47,12 +74,13 @@ pub fn open_export(bind_ip: str, drive_or_path: str) -> Result<ExportBacking, st
             } else if (code == 3) {
                 return .Err("Run LanHare as Administrator or share a specific folder instead of a drive root.")
             } else if (code == 5) {
-                return .Err("Sharing an entire physical SSD is blocked for privacy. Pick a game folder or a .vhdx disk.")
+                return .Err("Sharing an entire physical SSD/partition requires confirmation. Pick a game folder or a .vhdx disk, or confirm sharing the drive.")
             }
-            return .Err("Virtual disk volume unavailable (code ${code}).")
+            return .Err("Drive volume unavailable (code ${code}).")
         }
         let vbytes = sz_arr[0]
         let mbr = bshare.nbd.build_synthetic_mbr(vbytes)
+        let kind_lbl = if (allow_physical) { "SSD/partition" } else { "Virtual Disk" }
         return .Ok(ExportBacking {
             is_raw_vhd: true,
             raw_handle: h,
@@ -60,7 +88,7 @@ pub fn open_export(bind_ip: str, drive_or_path: str) -> Result<ExportBacking, st
             export_size: bshare.nbd.MBR_DATA_OFFSET + vbytes,
             mbr_sector: move mbr,
             vexfat: bshare.vexfat.VirtualExFat.empty(),
-            status_msg: "Virtual Disk read-only export on ${bind_ip}:10809",
+            status_msg: "${kind_lbl} read-only export on ${bind_ip}:10809",
         })
     }
 

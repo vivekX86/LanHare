@@ -12,11 +12,23 @@ pub struct GameEntry {
     pub is_steam: bool = true
     pub is_custom: bool = false
     pub running: bool = false
+    pub hidden: bool = false
 }
 
 pub struct QuotedPair {
     pub key: str
     pub val: str
+}
+
+pub struct SteamSearchHit {
+    pub appid: str
+    pub name: str
+}
+
+pub struct GameMetaOverride {
+    pub appid: str
+    pub name: str
+    pub steam_appid: str
 }
 
 /// Finds the next unescaped `"` character at or after `start`.
@@ -118,6 +130,7 @@ pub fn parse_appmanifest(content: str) -> Option<GameEntry> {
         is_steam: true,
         is_custom: false,
         running: false,
+        hidden: false,
     })
 }
 
@@ -289,11 +302,56 @@ pub fn make_dir_appid(name: str) -> str {
     out.to_str() catch { _ => "dir:game" }
 }
 
-/// Skips internal Windows/Steam metadata folders when scanning non-Steam game roots.
+/// Skips internal Windows/Steam/redist/dev metadata folders when scanning non-Steam game roots.
 pub fn should_skip_nonsteam_subdir(name: str) -> bool {
     if (name.is_empty() || name.starts_with(".") || name.starts_with("$")) { return true }
     let low = bshare.protocol.ascii_lower(name)
-    low == "steamapps" || low == "steamlibrary" || low == "steam" || low == "system volume information" || low == "_backing"
+    low == "steamapps" || low == "steamlibrary" || low == "steam" ||
+        low == "system volume information" || low == "_backing" ||
+        low == "_commonredist" || low == "commonredist" ||
+        low == "_redist" || low == "redist" || low == "redistributables" ||
+        low == "directx" || low == "support" || low == "docs" ||
+        low == "soundtrack" || low == "bonus" || low == "screenshots" ||
+        low == "windows" || low == "program files" || low == "program files (x86)" ||
+        low == "programdata" || low == "users" || low == "perflogs" ||
+        low == "recovery" || low == "temp" || low == "tmp" ||
+        low == "downloads" || low == "documents" || low == "desktop" ||
+        low == "videos" || low == "music" || low == "pictures" ||
+        low == "appdata" || low == "venv" || low == "node_modules" ||
+        low == "__pycache__" || low == "llvm" || low == "mingw" ||
+        low == "python" || low == "rustup" || low == "cargo" ||
+        low == "cmake" || low == "sdk" || low == "toolchain"
+}
+
+/// Skips dev environment subfolders when recursing to locate a game's main executable.
+pub fn should_skip_exe_scan_subdir(name: str) -> bool {
+    if (name.is_empty() || name.starts_with(".") || name.starts_with("$")) { return true }
+    let low = bshare.protocol.ascii_lower(name)
+    low == "venv" || low == "node_modules" || low == "__pycache__" ||
+        low == "site-packages" || low == "scripts" || low == "_commonredist" ||
+        low == "commonredist" || low == "_redist" || low == "redist" ||
+        low == "directx" || low == "support" || low == "docs"
+}
+
+/// Returns true for non-game Windows executables (installers, crash handlers, redistributables, dev tools).
+pub fn is_ignored_game_exe(name: str) -> bool {
+    let low = bshare.protocol.ascii_lower(name)
+    if (!low.ends_with(".exe")) { return true }
+    low.contains("unins") || low.contains("crash") || low.contains("unitycrash") ||
+        low.contains("vcredist") || low.contains("vc_redist") || low.contains("dxsetup") ||
+        low.contains("setup") || low.contains("updater") || low.contains("helper") ||
+        low.contains("redist") || low.contains("crs-handler") || low.contains("crs-") ||
+        low.contains("bugreport") || low.contains("errorhandler") || low.contains("crashpad") ||
+        low.contains("dotnet") || low.contains("prereq") || low.contains("directx") ||
+        low.contains("physx") || low.contains("openal") || low.contains("autorun") ||
+        low.contains("installscript") || low.contains("activation") ||
+        low.contains("troubleshoot") || low.contains("sysinfo") ||
+        low.contains("easyanticheat_eos_setup") || low.contains("battleye") ||
+        low == "python.exe" || low == "pythonw.exe" || low == "pip.exe" ||
+        low == "distro.exe" || low == "wheel.exe" || low == "pytest.exe" ||
+        low == "git.exe" || low == "node.exe" || low == "npm.exe" ||
+        low == "cargo.exe" || low == "rustc.exe" || low == "clang.exe" ||
+        low == "gcc.exe" || low == "cmake.exe" || low == "ninja.exe"
 }
 
 /// Escapes backslashes for Steam VDF values (`C:\Program Files` -> `C:\\Program Files`).
@@ -512,4 +570,86 @@ pub fn parse_kv_line(line: str) -> Option<QuotedPair> {
     let v = s[(sep + 1)..s.len()].clone().trim()
     if (k.is_empty()) { return .None }
     .Some(QuotedPair { key: k, val: v })
+}
+
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    if (n < 10) { '0' + n } else { 'A' + (n - 10) }
+}
+
+/// Percent-encodes a query string component for HTTP GET requests.
+pub fn url_encode_query(s: str) -> str {
+    let trimmed = s.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() * 2)
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        let safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if (safe) {
+            out.push_byte(c)
+        } else if (c == ' ') {
+            out.push_str("%20")
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_nibble((c >> 4) & 0x0F))
+            out.push_byte(hex_upper_nibble(c & 0x0F))
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Parses up to 5 game suggestions from Steam's public `storesearch` JSON endpoint.
+pub fn parse_steam_store_search(json: str) -> Vec<SteamSearchHit> {
+    let out: Vec<SteamSearchHit> = []
+    if (json.is_empty()) { return move out }
+    let root = std.json.Cursor.new(std.bytes.of_str(json))
+    let arr = try { root.field("items")? } catch { _ => return move out }
+    for _i in 0..16 {
+        if (out.len() >= 5) { break }
+        let item_opt = try { arr.next_elem()? } catch { _ => break }
+        let .Some(item) = item_opt else { break }
+        let id_num = try { item.field("id")?.as_u64()? } catch { _ => 0 }
+        let id_str = if (id_num > 0) {
+            "${id_num}"
+        } else {
+            (try { item.field("id")?.as_str()? } catch { _ => "" }).trim()
+        }
+        let name = (try { item.field("name")?.as_str()? } catch { _ => "" }).trim()
+        if (id_str.is_empty() || name.is_empty()) { continue }
+        out.push(SteamSearchHit { appid: id_str, name })
+    }
+    move out
+}
+
+/// Strips tabs and line breaks so values written to TSV override files cannot corrupt rows.
+pub fn sanitize_tsv_field(s: str) -> str {
+    let clean = s.replace("\t", " ").replace("\r", "").replace("\n", " ")
+    clean.trim()
+}
+
+/// Parses a `game_meta_overrides.txt` line (`appid\tdisplay_name\tsteam_appid`).
+pub fn parse_meta_override_line(raw_line: str) -> Option<GameMetaOverride> {
+    let line = if (raw_line.ends_with("\r")) {
+        raw_line[0..(raw_line.len() - 1)].clone()
+    } else {
+        raw_line.clone()
+    }
+    let trimmed = strip_bom(line)
+    if (trimmed.trim().is_empty()) { return .None }
+    let .Some(t1) = (try trimmed.find("\t")).ok() else { return .None }
+    let appid = trimmed[0..t1].clone().trim()
+    if (appid.is_empty()) { return .None }
+    let rest = trimmed[(t1 + 1)..trimmed.len()].clone()
+    let name = ""
+    let steam_appid = ""
+    match (try rest.find("\t")).ok() {
+        .Some(t2) => {
+            name = rest[0..t2].clone().trim()
+            steam_appid = rest[(t2 + 1)..rest.len()].clone().trim()
+        }
+        .None => {
+            name = rest.trim()
+        }
+    }
+    if (name.is_empty() && steam_appid.is_empty()) { return .None }
+    .Some(GameMetaOverride { appid, name, steam_appid })
 }

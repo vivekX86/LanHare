@@ -1,6 +1,6 @@
-# LanHare — Play Steam & Normal Games Over LAN Simultaneously
+# LanHare — One Install, Play Together on LAN
 
-Share a game from one PC to another over your local network and play simultaneously — works with both **Steam** and **normal (non-Steam)** games without re-downloading.
+Share one game install over LAN and run multiple instances at once — works with Steam and non-Steam games.
 
 Built in [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and C as a native Windows app.
 
@@ -13,18 +13,15 @@ Built in [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and C 
 - **Virtual drives** — Create expanding `.VHDX` drives (MB or GB) or mount existing `.VHD`/`.VHDX` disks.
 - **Update check** — Checks the latest GitHub release on startup and notifies you if a newer version is available.
 
-## What's New (v0.1.7)
+## What's New (v0.1.8)
 
-- **`32 KiB` cache chunks + `streak >= 2` prefetch** — Aligns cache slots 1-to-1 with exFAT's `32 KiB` cluster size and waits for confirmed sequential reads before prefetching (while keeping `512 KiB` foreground / `256 KiB` prefetch batches). Measured on Destiny 2:
-  - Total read amplification dropped from **`2.32×` → `1.58×` → `1.31×`** (**`-43%`** vs original, **`-17%`** vs v0.1.6)
-  - Prefetch usefulness improved from **`41.8%` → `60.9%` → `72.1%`**
-  - Wasted evicted prefetch fell from **`1.175 GiB` → `0.728 GiB` → `0.340 GiB`** (**`-71%`** vs original)
-- **Bug & edge-case fixes**:
-  - Added iSCSI `Task Management (0x02 → 0x22)` handling so `ABORT TASK` / `LUN RESET` no longer drops the session.
-  - Replaced bounds checks in NBD and iSCSI read/write paths with overflow-safe checks.
-  - Fixed a 100% CPU spin loop in the prefetch worker when all range slots are busy.
-  - Kept draining child helper pipes in `run_hidden_capture` to prevent pipe deadlocks.
-  - Cleared `from_pf`/`fg_used` flags explicitly on cache reset and aligned VPD `0xB0` optimal granularity to `32 KiB`.
+- **Edit games before or while sharing** — Rename games, search Steam for matching names and banners, and pick the right `.exe` (works for non-Steam and custom games).
+- **Hidden games stay visible on host** — Click **Hide** to keep a folder or non-game off clients; it stays greyed out on your side with an **Unhide** button.
+- **No more freezing when picking a drive** — Full folders and drives only scan when you click **Scan for Games** (runs in the background). Clicking a detected **Steam** library chip scans it automatically.
+- **Built-in Admin (UAC) prompt** — Compiling yourself now asks for Administrator automatically with no extra script.
+- **Share a full SSD/partition with confirmation** — Allowed after a clear warning dialog.
+- **Pick exe opens the right folder** — Always opens directly inside the game's install folder instead of a random last-used folder.
+- **Clearer labels** — Renamed **Saved Game Cache** to **Cache & Data Folder** with **Change Path**, **Open**, **Save**, and **Clear Cache** buttons.
 
 ## Requirements
 
@@ -38,10 +35,11 @@ Built in [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and C 
 ```powershell
 blood check --all-errors
 blood test
-blood build --release -o bin\LanHare_v0.1.7.exe
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\embed_manifest.ps1 -ExePath bin\LanHare_v0.1.7.exe
-.\bin\LanHare_v0.1.7.exe
+blood build --release -o bin\LanHare_v0.1.8.exe
+.\bin\LanHare_v0.1.8.exe
 ```
+
+LanHare automatically prompts for Administrator (UAC) at startup — no extra post-build script is required.
 
 ## License
 

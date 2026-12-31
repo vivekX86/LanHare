@@ -279,3 +279,44 @@ test "iscsi cache chunk alignment and task management opcodes" {
     assert bshare.iscsi.OP_TASK_MGT_REQ == 0x02
     assert bshare.iscsi.OP_TASK_MGT_RESP == 0x22
 }
+
+test "steam store search, meta overrides, and non-game exe filter" {
+    assert bshare.steam.url_encode_query("Halo Infinite: Campaign!") == "Halo%20Infinite%3A%20Campaign%21"
+    assert bshare.steam.url_encode_query("  Elden_Ring-2.0~  ") == "Elden_Ring-2.0~"
+
+    let store_json = "{\"items\":[{\"id\":1240440,\"name\":\"Halo Infinite\"},{\"id\":1091500,\"name\":\"Cyberpunk 2077\"},{\"id\":\"730\",\"name\":\"Counter-Strike 2\"},{\"id\":1,\"name\":\"A\"},{\"id\":2,\"name\":\"B\"},{\"id\":3,\"name\":\"C\"}]}"
+    let hits = bshare.steam.parse_steam_store_search(store_json)
+    assert hits.len() == 5
+    assert hits[0].appid == "1240440" && hits[0].name == "Halo Infinite"
+    assert hits[1].appid == "1091500" && hits[1].name == "Cyberpunk 2077"
+    assert hits[2].appid == "730" && hits[2].name == "Counter-Strike 2"
+
+    let m1 = bshare.steam.parse_meta_override_line("dir:halo_infinite_steamggnet\tHalo Infinite\t1240440\r")
+    assert m1 is .Some(ov1) && ov1.appid == "dir:halo_infinite_steamggnet" && ov1.name == "Halo Infinite" && ov1.steam_appid == "1240440"
+    let m2 = bshare.steam.parse_meta_override_line("dir:cyberpunk_2077\tCyberpunk 2077\t")
+    assert m2 is .Some(ov2) && ov2.appid == "dir:cyberpunk_2077" && ov2.name == "Cyberpunk 2077" && ov2.steam_appid.is_empty()
+    let m3 = bshare.steam.parse_meta_override_line("2073850\tTHE FINALS")
+    assert m3 is .Some(ov3) && ov3.appid == "2073850" && ov3.name == "THE FINALS" && ov3.steam_appid.is_empty()
+    assert bshare.steam.parse_meta_override_line("   ").is_none()
+    assert bshare.steam.sanitize_tsv_field("Foo\tBar\r\nBaz") == "Foo Bar Baz"
+
+    assert bshare.steam.is_ignored_game_exe("unins000.exe")
+    assert bshare.steam.is_ignored_game_exe("UnityCrashHandler64.exe")
+    assert bshare.steam.is_ignored_game_exe("vc_redist.x64.exe")
+    assert bshare.steam.is_ignored_game_exe("UE4PrereqSetup_x64.exe")
+    assert bshare.steam.is_ignored_game_exe("distro.exe")
+    assert bshare.steam.is_ignored_game_exe("python.exe")
+    assert bshare.steam.is_ignored_game_exe("readme.txt")
+    assert !bshare.steam.is_ignored_game_exe("HaloInfinite.exe")
+    assert !bshare.steam.is_ignored_game_exe("UnityOfCommand2.exe")
+
+    assert bshare.steam.should_skip_nonsteam_subdir("_CommonRedist")
+    assert bshare.steam.should_skip_nonsteam_subdir("DirectX")
+    assert bshare.steam.should_skip_nonsteam_subdir("Soundtrack")
+    assert bshare.steam.should_skip_nonsteam_subdir("node_modules")
+    assert bshare.steam.should_skip_nonsteam_subdir("Windows")
+    assert !bshare.steam.should_skip_nonsteam_subdir("Halo Infinite")
+    assert bshare.steam.should_skip_exe_scan_subdir(".venv")
+    assert bshare.steam.should_skip_exe_scan_subdir("Scripts")
+    assert !bshare.steam.should_skip_exe_scan_subdir("bin")
+}

@@ -88,7 +88,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: LanHare ${{ github.ref_name }}
-          generate_release_notes: true
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false
           files: |
             bin/${{ steps.ver.outputs.exe_name }}
             bin/SHA256SUMS.txt

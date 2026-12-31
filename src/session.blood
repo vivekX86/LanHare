@@ -22,6 +22,7 @@ pub struct LogLine {
 pub struct RuntimeState {
     pub host_active: bool = false
     pub host_start_req: bool = false
+    pub host_allow_physical: bool = false
     pub host_ip: str = ""
     pub host_drive: str = ""
     pub host_nbd_active: bool = false
@@ -68,6 +69,32 @@ pub struct RuntimeState {
     pub cli_launching_appid: str = ""
     pub cli_running_pids: Map<str, u32> = Map.new()
     pub cli_last_rtt_ms: u64 = 0
+
+    // Host-side game configuration (async Steam Store search & banner fetch)
+    pub host_search_req: bool = false
+    pub host_search_busy: bool = false
+    pub host_search_query: str = ""
+    pub host_search_seq: u64 = 0
+    pub host_search_done_seq: u64 = 0
+    pub host_search_results: Vec<bshare.steam.SteamSearchHit> = []
+    pub host_search_dirty: bool = false
+    pub host_meta_req: bool = false
+    pub host_meta_busy: bool = false
+    pub host_meta_appid: str = ""
+    pub host_meta_steam_appid: str = ""
+    pub host_meta_dir: str = ""
+    pub host_meta_banner_out: str = ""
+    pub host_meta_exe_out: str = ""
+    pub host_meta_done_seq: u64 = 0
+    pub host_meta_dirty: bool = false
+    pub host_cfg_refresh_req: bool = false
+    pub host_scan_req: bool = false
+    pub host_scan_busy: bool = false
+    pub host_scan_dir: str = ""
+    pub host_scan_games: Vec<bshare.steam.GameEntry> = []
+    pub host_scan_seq: u64 = 0
+    pub host_scan_done_seq: u64 = 0
+    pub host_scan_dirty: bool = false
 
     pub discovered: Vec<bshare.discovery.DiscoveredPeer> = []
     pub logs: Vec<LogLine> = []
@@ -478,13 +505,16 @@ pub fn host_supervisor_loop(
     loop {
         let stopping = false
         let should_start = false
+        let allow_phys = false
         let h_ip = ""
         let h_drv = ""
         rt_mutex.with_mutex { rt =>
             stopping = rt.app_stopping
             if (rt.host_start_req) {
                 should_start = true
+                allow_phys = rt.host_allow_physical
                 rt.host_start_req = false
+                rt.host_allow_physical = false
                 h_ip = rt.host_ip.clone()
                 h_drv = rt.host_drive.clone()
             }
@@ -495,7 +525,7 @@ pub fn host_supervisor_loop(
             continue
         }
 
-        match bshare.nbd_srv.open_export(h_ip, h_drv) {
+        match bshare.nbd_srv.open_export_ex(h_ip, h_drv, allow_phys) {
             .Ok(backing) => {
                 let nbd_msg = backing.status_msg.clone()
                 let bundle = bshare.library.build_host_bundle_json(h_drv, true)
@@ -1416,13 +1446,13 @@ pub fn connect_client_mode(
         let ov = ov_map.lookup(games[i].appid) ?? ""
         if (!ov.is_empty()) {
             games[i].exe_rel = ov
-        } else if (games[i].is_steam && !games[i].steam_appid.is_empty()) {
+        } else if (!games[i].steam_appid.is_empty() && (games[i].is_steam || games[i].exe_rel.is_empty())) {
             let sc_exe = sc_map.lookup(games[i].steam_appid) ?? ""
             if (!sc_exe.is_empty() && sc_exe != "__NONE__" && sc_exe != "__NON_GAME__") {
                 games[i].exe_rel = sc_exe
             }
         }
-        if (games[i].is_steam && !games[i].steam_appid.is_empty()) {
+        if (!games[i].steam_appid.is_empty()) {
             let bp = bshare.library.find_cached_banner(games[i].steam_appid)
             if (!bp.is_empty()) {
                 init_banners.insert(games[i].appid.clone(), bp)
@@ -1557,7 +1587,7 @@ pub fn disconnect_client(rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>
 }
 
 /// Background worker that caches SteamCMD launch EXEs and Steam header banners after connecting,
-/// keeping heartbeat pings, disconnects, and game launches completely unblocked.
+/// and handles host-side Steam Store search / banner preview caching without blocking the UI thread.
 pub fn cli_meta_loop(
     move rt_mutex: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
 ) needs { bshare.platform.WinNative } {
@@ -1565,11 +1595,46 @@ pub fn cli_meta_loop(
     loop {
         let stopping = false
         let do_meta = false
+        let do_host_search = false
+        let do_host_meta = false
+        let do_host_refresh = false
+        let do_host_scan = false
+        let h_query = ""
+        let h_search_seq: u64 = 0
+        let h_scan_dir = ""
+        let h_scan_seq: u64 = 0
+        let h_meta_appid = ""
+        let h_meta_sid = ""
+        let h_meta_dir = ""
+        let h_drv = ""
         let snap_ip = ""
         let snap_games: Vec<bshare.steam.GameEntry> = []
         rt_mutex.with_mutex { rt =>
             stopping = rt.app_stopping
-            if (rt.cli_meta_req && rt.cli_connected) {
+            if (rt.host_cfg_refresh_req && rt.host_active && !rt.host_drive.is_empty()) {
+                do_host_refresh = true
+                rt.host_cfg_refresh_req = false
+                h_drv = rt.host_drive.clone()
+            } else if (rt.host_scan_req) {
+                do_host_scan = true
+                rt.host_scan_req = false
+                rt.host_scan_busy = true
+                h_scan_dir = rt.host_scan_dir.clone()
+                h_scan_seq = rt.host_scan_seq
+            } else if (rt.host_search_req) {
+                do_host_search = true
+                rt.host_search_req = false
+                rt.host_search_busy = true
+                h_query = rt.host_search_query.clone()
+                h_search_seq = rt.host_search_seq
+            } else if (rt.host_meta_req) {
+                do_host_meta = true
+                rt.host_meta_req = false
+                rt.host_meta_busy = true
+                h_meta_appid = rt.host_meta_appid.clone()
+                h_meta_sid = rt.host_meta_steam_appid.clone()
+                h_meta_dir = rt.host_meta_dir.clone()
+            } else if (rt.cli_meta_req && rt.cli_connected) {
                 do_meta = true
                 rt.cli_meta_req = false
                 rt.cli_meta_busy = true
@@ -1578,8 +1643,57 @@ pub fn cli_meta_loop(
             }
         }
         if (stopping) { break }
+        if (do_host_refresh) {
+            let bundle = bshare.library.build_host_bundle_json(h_drv, true)
+            let games = bshare.library.scan_all_games(h_drv)
+            let gcount = games.len()
+            rt_mutex.with_mutex { rt =>
+                if (!rt.app_stopping && rt.host_active && rt.host_drive == h_drv) {
+                    rt.host_bundle_json = bundle
+                    rt.host_game_count = gcount
+                }
+            }
+            continue
+        }
+        if (do_host_scan) {
+            let scanned = bshare.library.scan_all_games_ex(h_scan_dir, true)
+            rt_mutex.with_mutex { rt =>
+                if (!rt.app_stopping && rt.host_scan_seq == h_scan_seq) {
+                    rt.host_scan_games = move scanned
+                    rt.host_scan_busy = false
+                    rt.host_scan_done_seq = h_scan_seq
+                    rt.host_scan_dirty = true
+                }
+            }
+            continue
+        }
+        if (do_host_search) {
+            let hits = bshare.library.search_steam_games(h_query)
+            rt_mutex.with_mutex { rt =>
+                if (!rt.app_stopping && rt.host_search_seq == h_search_seq) {
+                    rt.host_search_results = move hits
+                    rt.host_search_busy = false
+                    rt.host_search_done_seq = h_search_seq
+                    rt.host_search_dirty = true
+                }
+            }
+            continue
+        }
+        if (do_host_meta) {
+            let meta = bshare.library.fetch_steamcmd_meta_and_banner(h_meta_sid, h_meta_dir)
+            rt_mutex.with_mutex { rt =>
+                if (!rt.app_stopping && rt.host_meta_appid == h_meta_appid && rt.host_meta_steam_appid == h_meta_sid) {
+                    rt.host_meta_banner_out = meta.banner_path
+                    rt.host_meta_exe_out = meta.exe_rel
+                    rt.host_meta_busy = false
+                    rt.host_meta_done_seq += 1
+                    rt.host_meta_dirty = true
+                }
+            }
+            continue
+        }
         if (!do_meta) {
-            bshare.platform.WinNative.sleep_ms(180)
+            bshare.platform.WinNative.sleep_ms(120)
             continue
         }
 
@@ -1591,7 +1705,7 @@ pub fn cli_meta_loop(
             }
             if (abort) { break }
             let g = snap_games[i]
-            if (!g.is_steam || g.steam_appid.is_empty()) { continue }
+            if (g.steam_appid.is_empty()) { continue }
             let meta = bshare.library.fetch_steamcmd_meta_and_banner(g.steam_appid, g.folder_path)
             let has_ov = !(ov_map.lookup(g.appid) ?? "").is_empty()
             rt_mutex.with_mutex { rt =>
@@ -1599,7 +1713,7 @@ pub fn cli_meta_loop(
                     if (!meta.banner_path.is_empty()) {
                         rt.cli_banners.insert(g.appid.clone(), meta.banner_path)
                     }
-                    if (!has_ov && !meta.exe_rel.is_empty()) {
+                    if (!has_ov && !meta.exe_rel.is_empty() && (g.is_steam || g.exe_rel.is_empty())) {
                         for j in 0..rt.cli_games.len() {
                             if (rt.cli_games[j].appid == g.appid) {
                                 rt.cli_games[j].exe_rel = meta.exe_rel.clone()

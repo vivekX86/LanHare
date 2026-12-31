@@ -54,7 +54,7 @@ shareable extern service WinNative {
     fn delete_file(path: [u8]) -> i32 = "bsw_delete_file"
     fn set_hidden(path: [u8]) -> i32 = "bsw_set_hidden"
 
-    fn open_raw_vhd_volume(drive_letter: [u8], mut size_out: [u64], mut err_out: [i32]) -> u64 = "bsw_open_raw_vhd_volume"
+    fn open_raw_vhd_volume(drive_letter: [u8], allow_physical: i32, mut size_out: [u64], mut err_out: [i32]) -> u64 = "bsw_open_raw_vhd_volume"
     fn open_file_rw(path: [u8], create_mode: i32) -> u64 = "bsw_open_file_rw"
     fn open_file_ro(path: [u8]) -> u64 = "bsw_open_file_ro"
     fn read_path_at(path: [u8], offset: u64, mut buf: [u8]) -> i32 = "bsw_read_path_at"
@@ -93,6 +93,8 @@ shareable extern service WinNative {
     fn sem_close(handle: u64) -> () = "bsw_sem_close"
 
     fn is_elevated() -> i32 = "bsw_is_elevated"
+    fn relaunch_elevated() -> i32 = "bsw_relaunch_elevated"
+    fn msgbox_error(title: [u8], msg: [u8]) -> () = "bsw_msgbox_error"
     fn run_ps_hidden(script: [u8], elevated: i32, mut out: [u8]) -> i32 = "bsw_run_ps_hidden"
     fn run_diskpart(script: [u8], mut err_out: [u8]) -> i32 = "bsw_run_diskpart"
     fn pick_folder(title: [u8], mut out: [u8]) -> i32 = "bsw_pick_folder"

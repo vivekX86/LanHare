@@ -1,6 +1,6 @@
 Package {
     name: "bshare"
-    version: "0.1.7"
+    version: "0.1.8"
     entry: "bshare.main"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
@@ -22,7 +22,7 @@ Package {
     }
     windows: Windows {
         product: "LanHare"
-        description: "LanHare - Share Steam & Normal Games Over LAN to Play Simultaneously"
+        description: "LanHare - One game install, play together on LAN"
         company: "LanHare"
         copyright: "LanHare"
     }

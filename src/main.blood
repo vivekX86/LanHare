@@ -27,9 +27,24 @@ pub enum Msg {
     BrowseShareVhdx
     UseSteamDir { path: str }
     StartHost
+    ConfirmSharePhysical
+    CancelSharePhysical
     StopHost
     CopyHostIp
     KickClient { id: str }
+    RescanHostGames
+    ExcludeHostGame { appid: str }
+    UnhideHostGame { appid: str }
+    OpenHostGameEditor { appid: str }
+    CloseHostGameEditor
+    SetEditGameName { val: str }
+    SetEditGameExe { val: str }
+    PickEditGameExe
+    SetEditSearchQuery { val: str }
+    SearchSteamForGame
+    PickSteamSuggestion { appid: str, name: str }
+    ClearSteamMatch
+    SaveHostGameConfig
 
     // Join (Client)
     ScanNearby
@@ -90,9 +105,29 @@ pub struct AppState {
     pub host_active: bool = false
     pub host_ip: str = ""
     pub host_drive: str = ""
+    pub host_scanned_dir: str = ""
     pub host_nbd_active: bool = false
     pub host_nbd_status: str = "Not sharing yet"
+    pub confirm_physical_drive: str = ""
     pub host_clients: Vec<bshare.session.ClientPeer> = []
+    pub host_games: Vec<bshare.steam.GameEntry> = []
+    pub host_scan_busy: bool = false
+    pub host_scan_done: bool = false
+
+    // Host game editor modal state
+    pub edit_game_appid: str = ""
+    pub edit_game_folder: str = ""
+    pub edit_game_name: str = ""
+    pub edit_game_steam_appid: str = ""
+    pub edit_game_exe: str = ""
+    pub edit_search_query: str = ""
+    pub edit_search_results: Vec<bshare.steam.SteamSearchHit> = []
+    pub edit_search_busy: bool = false
+    pub edit_search_done: bool = false
+    pub edit_meta_busy: bool = false
+    pub edit_banner_path: str = ""
+    pub edit_banner_loaded_path: str = ""
+    pub edit_banner_id: ui.ImageId = ui.ImageId.none()
 
     // Join controls & live snapshot
     pub join_input: str = ""
@@ -894,6 +929,130 @@ priv fn draw_host(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
         }
+
+        let low_hd = bshare.protocol.ascii_lower(s.host_drive.trim())
+        let is_vhd_file = low_hd.ends_with(".vhdx") || low_hd.ends_with(".vhd")
+        if (!low_hd.is_empty() && !is_vhd_file) {
+            draw_host_games_card(s, mut v, sc, cs, ts, ms, bs)
+        }
+    }
+}
+
+priv fn draw_host_games_card(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    sc: f32,
+    cs: ui.StyleId,
+    ts: ui.StyleId,
+    ms: ui.StyleId,
+    bs: ui.StyleId,
+) {
+    v.col("h_games_card", ui.Box { gap: 10.0 * sc, style: cs }) { mut v =>
+        v.row("hgc_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.col("hgc_titles", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                let vis_cnt: u64 = 0
+                let hid_cnt: u64 = 0
+                for ci in 0..s.host_games.len() {
+                    if (s.host_games[ci].hidden) { hid_cnt += 1 } else { vis_cnt += 1 }
+                }
+                let hdr_txt = if (!s.host_scan_done) {
+                    "Games in Folder"
+                } else if (hid_cnt > 0) {
+                    "Games in Folder (${vis_cnt} shared, ${hid_cnt} hidden)"
+                } else {
+                    "Games in Folder (${vis_cnt})"
+                }
+                v.text("hgc_t", hdr_txt, ts)
+                v.text("hgc_d", "Optional — scan to rename games, pick executables, or match Steam artwork.", ms)
+            }
+            if (s.host_scan_busy) {
+                disabled_btn(mut v, "btn_rescan_hg", "Scanning...", false)
+            } else if (s.host_scan_done) {
+                secondary_btn(mut v, "btn_rescan_hg", "Rescan", .RescanHostGames)
+            } else {
+                primary_btn(mut v, "btn_rescan_hg", "Scan for Games", .RescanHostGames)
+            }
+        }
+        if (s.host_scan_busy) {
+            let empty_box = well_style_s(mut v, sc)
+            v.row("hgc_busy", ui.Box { w: .Fill, h: .Fixed { pt: 64.0 * sc }, align: .Center, justify: .Center, style: empty_box }) { mut v =>
+                v.text("hgc_busy_t", "Searching folder for games...", bs)
+            }
+        } else if (!s.host_scan_done) {
+            let empty_box = well_style_s(mut v, sc)
+            v.row("hgc_idle", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 * sc }, align: .Center, justify: .Center, style: empty_box }) { mut v =>
+                v.text("hgc_idle_t", "Click Scan for Games to detect games here (you can also start sharing without scanning).", ms)
+            }
+        } else if (s.host_games.is_empty()) {
+            let empty_box = well_style_s(mut v, sc)
+            v.row("hgc_empty_box", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 * sc }, align: .Center, justify: .Center, style: empty_box }) { mut v =>
+                v.text("hgc_empty", "No games detected in this folder.", ms)
+            }
+        } else {
+            for i in 0..s.host_games.len() {
+                let g = s.host_games[i]
+                let row_st = if (g.hidden) {
+                    v.style(ui.Style {
+                        bg: .Some(ui.Color.from_rgb(0x161416, 0.72))
+                        border: .Some(ui.Color.from_rgb(0x2B2528, 1.0))
+                        border_w: 1.0
+                        radius: 8.0 * sc
+                        pad: ui.Insets.xy(12.0 * sc, 9.0 * sc)
+                    })
+                } else {
+                    well_style_s(mut v, sc)
+                }
+                let name_st = if (g.hidden) {
+                    v.style(ui.Style {
+                        font: ui.Font.sized(13.0 * sc, ui.FACE_REGULAR)
+                        color: .Some(ui.Color.from_rgb(0x7C7377, 1.0))
+                    })
+                } else {
+                    bs
+                }
+                let sub_st = if (g.hidden) {
+                    v.style(ui.Style {
+                        font: ui.Font.sized(12.0 * sc, ui.FACE_REGULAR)
+                        color: .Some(ui.Color.from_rgb(0x635B5F, 1.0))
+                    })
+                } else {
+                    ms
+                }
+                v.row("hg_${i}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0, style: row_st }) { mut v =>
+                    v.col("hgi_${i}", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.row("hgn_r_${i}", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.text("hgn_${i}", g.name, name_st)
+                            if (g.hidden) {
+                                pill_neutral(mut v, "hgp_${i}", "Hidden")
+                            } else if (g.is_steam) {
+                                pill_ok(mut v, "hgp_${i}", "Steam")
+                            } else if (!g.steam_appid.is_empty()) {
+                                pill_purple(mut v, "hgp_${i}", "Matched")
+                            } else {
+                                pill_neutral(mut v, "hgp_${i}", "Folder")
+                            }
+                        }
+                        let exe_lbl = if (!g.exe_rel.is_empty()) { g.exe_rel.clone() } else { "No executable picked" }
+                        let sub = if (g.hidden) {
+                            "${exe_lbl}  •  Hidden from clients"
+                        } else if (!g.size_str.is_empty()) {
+                            "${exe_lbl}  •  ${g.size_str}"
+                        } else {
+                            exe_lbl
+                        }
+                        v.text("hgs_${i}", sub, sub_st)
+                    }
+                    v.row("hga_${i}", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        if (g.hidden) {
+                            secondary_btn(mut v, "hgu_${i}", "Unhide", .UnhideHostGame { appid: g.appid.clone() })
+                        } else {
+                            secondary_btn(mut v, "hge_${i}", "Edit", .OpenHostGameEditor { appid: g.appid.clone() })
+                            soft_danger_btn(mut v, "hgx_${i}", "Hide", .ExcludeHostGame { appid: g.appid.clone() })
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1079,7 +1238,7 @@ priv fn draw_client_preview(s: AppState, mut v: ui.View<Msg>) {
         let hero_playing = (s.cli_running_pids.lookup(sg.appid) ?? 0) != 0
         let hero_starting = s.cli_launching_appid == sg.appid
         v.row("cp_hero", ui.Box { align: .Center, gap: 20.0 * sc, style: hs }) { mut v =>
-            draw_banner_art(mut v, "hero_art_${sel_idx}", hero_w, hero_h, 10.0 * sc, hero_img, sg.name, s.cli_meta_busy && sg.is_steam, sc, sg.appid.clone(), hero_playing, hero_starting, 48.0 * sc)
+            draw_banner_art(mut v, "hero_art_${sel_idx}", hero_w, hero_h, 10.0 * sc, hero_img, sg.name, s.cli_meta_busy && !sg.steam_appid.is_empty(), sc, sg.appid.clone(), hero_playing, hero_starting, 48.0 * sc)
             v.col("hero_meta", ui.Box { w: .Fill, h: .Fixed { pt: hero_h }, justify: .SpaceBetween, gap: 8.0 * sc }) { mut v =>
                 v.col("hero_top", ui.Box { w: .Fill, gap: 8.0 * sc }) { mut v =>
                     v.text("hero_name", sg.name, hero_title_st)
@@ -1150,7 +1309,7 @@ priv fn draw_client_preview(s: AppState, mut v: ui.View<Msg>) {
                         let g_playing = (s.cli_running_pids.lookup(g.appid) ?? 0) != 0
                         let g_starting = s.cli_launching_appid == g.appid
                         v.col("gt_${idx}", ui.Box { w: .Fixed { pt: tile_w }, gap: 7.0 * sc, style: tile_st }) { mut v =>
-                            draw_banner_art(mut v, "gt_art_${idx}", tile_img_w, tile_img_h, 7.0 * sc, img_id, g.name, s.cli_meta_busy && g.is_steam, sc, g.appid.clone(), g_playing, g_starting, 38.0 * sc)
+                            draw_banner_art(mut v, "gt_art_${idx}", tile_img_w, tile_img_h, 7.0 * sc, img_id, g.name, s.cli_meta_busy && !g.steam_appid.is_empty(), sc, g.appid.clone(), g_playing, g_starting, 38.0 * sc)
                             v.col("gt_foot_${idx}", ui.Box { w: .Fill, gap: 4.0 * sc }) { mut v =>
                                 let t_st = v.style(ui.Style {
                                     font: ui.Font.sized(12.5 * sc, if (selected) { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
@@ -1413,19 +1572,20 @@ priv fn draw_drives(s: AppState, mut v: ui.View<Msg>) {
                     }
                     v.row("att_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                         v.field("att_inp", "Pick a saved .vhdx file", s.attach_vhdx_path, ui.FieldSpec { style: inp }, { move val => .SetAttachVhdxPath { val } })
-                        secondary_btn(mut v, "att_br", "Browse", .BrowseAttachVhdx)
+                        secondary_btn(mut v, "att_br", "Choose File", .BrowseAttachVhdx)
                         primary_btn(mut v, "att_go", "Open Drive", .AttachVhdx)
                     }
                 }
 
                 v.col("set_card", ui.Box { h: .Fixed { pt: side_h }, justify: .SpaceBetween, gap: 8.0 * sc, style: cs }) { mut v =>
                     v.col("set_top", ui.Box { gap: 4.0 }) { mut v =>
-                        v.text("sct", "Saved Game Cache", ts)
-                        v.text("sc_desc", "Where temporary changes and game shortcuts are stored on this PC.", ms)
+                        v.text("sct", "Cache & Data Folder", ts)
+                        v.text("sc_desc", "Where temporary changes and game settings are saved on this PC.", ms)
                     }
                     v.row("set_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                        v.field("dd_inp", "Folder for temporary files", s.data_dir, ui.FieldSpec { style: inp }, { move val => .SetDataDir { val } })
-                        secondary_btn(mut v, "dd_br", "Browse", .BrowseDataDir)
+                        v.field("dd_inp", "Folder for cache & settings", s.data_dir, ui.FieldSpec { style: inp }, { move val => .SetDataDir { val } })
+                        secondary_btn(mut v, "dd_br", "Change Path", .BrowseDataDir)
+                        secondary_btn(mut v, "dd_open", "Open", .OpenGameFolder { path: s.data_dir.clone() })
                         secondary_btn(mut v, "dd_save", "Save", .SaveDataDir)
                         soft_danger_btn(mut v, "dd_reset", "Clear Cache", .ResetCowCache)
                     }
@@ -1490,7 +1650,42 @@ priv fn draw_app(s: AppState, mut v: ui.View<Msg>) {
             }
         }
 
-        if (show_update) {
+        if (!s.edit_game_appid.is_empty()) {
+            draw_host_game_editor_modal(s, mut v, sc)
+        } else if (!s.confirm_physical_drive.is_empty()) {
+            let dim_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x090709, 0.70)) })
+            let modal_st = v.style(ui.Style {
+                bg: .Some(c_surface())
+                border: .Some(c_warn_line())
+                border_w: 1.5
+                radius: 12.0 * sc
+                pad: ui.Insets.all(20.0 * sc)
+                shadow_blur: 24.0
+                shadow_dy: 8.0
+                shadow_alpha: 0.50
+                animate: true
+                fade_enter: true
+                enter_dy: 8.0 * sc
+                transition: tr_panel()
+            })
+            let mt_st = title_style_s(mut v, sc)
+            let mb_st = body_style_s(mut v, sc)
+            let ms = muted_style_s(mut v, sc)
+            v.row("phys_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: dim_st }) { mut v =>
+                v.col("phys_modal", ui.Box { w: .Fixed { pt: clamp_f32(430.0 * sc, 380.0, 480.0) }, gap: 12.0 * sc, style: modal_st }) { mut v =>
+                    v.row("phys_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                        v.text("phys_t", "Share Entire SSD/Partition?", mt_st)
+                        pill_warn(mut v, "phys_tag", "Warning")
+                    }
+                    v.text("phys_body", "${s.confirm_physical_drive} is a physical SSD/partition (not a virtual .vhdx disk). Every file on this SSD/partition — including personal files outside game folders — will be readable (read-only) by friends who join your PC.", mb_st)
+                    v.text("phys_hint", "For better privacy, consider picking a specific game folder or creating a .vhdx drive on the More tab.", ms)
+                    v.row("phys_btns", ui.Box { w: .Fill, justify: .End, gap: 8.0, align: .Center }) { mut v =>
+                        secondary_btn(mut v, "phys_cancel", "Cancel", .CancelSharePhysical)
+                        danger_btn(mut v, "phys_confirm", "Share SSD/Partition", .ConfirmSharePhysical)
+                    }
+                }
+            }
+        } else if (show_update) {
             let dim_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x090709, 0.62)) })
             let modal_st = v.style(ui.Style {
                 bg: .Some(c_surface())
@@ -1525,6 +1720,138 @@ priv fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn draw_host_game_editor_modal(s: AppState, mut v: ui.View<Msg>, sc: f32) {
+    let dim_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x090709, 0.70)) })
+    let modal_st = v.style(ui.Style {
+        bg: .Some(c_surface())
+        border: .Some(c_accent_border())
+        border_w: 1.5
+        radius: 12.0 * sc
+        pad: ui.Insets.all(20.0 * sc)
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.50
+        animate: true
+        fade_enter: true
+        enter_dy: 8.0 * sc
+        transition: tr_panel()
+    })
+    let ts = title_style_s(mut v, sc)
+    let ms = muted_style_s(mut v, sc)
+    let bs = body_style_s(mut v, sc)
+    let sl = section_label_style_s(mut v, sc)
+    let inp = input_style_s(mut v, sc)
+    let modal_w = clamp_f32(560.0 * sc, 480.0, 640.0)
+
+    v.row("edit_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: dim_st }) { mut v =>
+        v.col("edit_modal", ui.Box { w: .Fixed { pt: modal_w }, gap: 12.0 * sc, style: modal_st }) { mut v =>
+            v.row("em_hdr", ui.Box { align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                v.col("em_ht", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("em_t", "Configure Game", ts)
+                    v.text("em_sub", s.edit_game_appid, ms)
+                }
+                if (!s.edit_game_steam_appid.is_empty()) {
+                    pill_ok(mut v, "em_sid", "AppID ${s.edit_game_steam_appid}")
+                }
+            }
+
+            // Optional banner preview when matched & cached
+            let has_prev = !s.edit_banner_id.is_none()
+            if (has_prev) {
+                let pv_w = clamp_f32(230.0 * sc, 180.0, 260.0)
+                let pv_h = pv_w * (215.0 / 460.0)
+                let pv_st = v.style(ui.Style {
+                    radius: 8.0 * sc
+                    bg: .Some(c_control())
+                    border: .Some(c_line_purple())
+                    border_w: 1.0
+                })
+                v.row("em_pv_row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    v.image_styled("em_pv_img", ui.Size { w: pv_w, h: pv_h }, s.edit_banner_id, pv_st)
+                    v.col("em_pv_meta", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.text("em_pv_ok", "Steam banner cached", bs)
+                        v.text("em_pv_hint", "Clients will automatically use this name and banner when they join.", ms)
+                        soft_danger_btn(mut v, "em_clr_match", "Clear Match", .ClearSteamMatch)
+                    }
+                }
+            }
+
+            v.col("em_nm_grp", ui.Box { gap: 5.0 }) { mut v =>
+                v.text("em_nm_l", "DISPLAY NAME", sl)
+                v.field("em_nm_in", "Enter game name", s.edit_game_name, ui.FieldSpec { style: inp }, { move val => .SetEditGameName { val } })
+            }
+
+            v.col("em_srch_grp", ui.Box { gap: 6.0 }) { mut v =>
+                v.text("em_srch_l", "SEARCH STEAM FOR NAME & BANNER", sl)
+                v.row("em_srch_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.field("em_srch_in", "Type a game title...", s.edit_search_query, ui.FieldSpec { style: inp }, { move val => .SetEditSearchQuery { val } })
+                    if (s.edit_search_busy) {
+                        disabled_btn(mut v, "em_srch_go", "Searching...", false)
+                    } else {
+                        secondary_btn(mut v, "em_srch_go", "Search", .SearchSteamForGame)
+                    }
+                }
+                if (s.edit_search_busy) {
+                    v.text("em_srch_st", "Searching Steam Store...", ms)
+                } else if (s.edit_meta_busy) {
+                    v.text("em_srch_st", "Downloading Steam banner & launch info...", ms)
+                } else if (!s.edit_search_results.is_empty()) {
+                    let res_box = v.style(ui.Style {
+                        bg: .Some(c_control())
+                        border: .Some(c_line())
+                        border_w: 1.0
+                        radius: 8.0 * sc
+                        pad: ui.Insets.all(6.0 * sc)
+                    })
+                    v.col("em_res", ui.Box { gap: 4.0, style: res_box }) { mut v =>
+                        for i in 0..s.edit_search_results.len() {
+                            let hit = s.edit_search_results[i]
+                            let row_st = v.style(ui.Style {
+                                bg: .Some(c_surface())
+                                hover_bg: .Some(c_surface_hi())
+                                border: .Some(c_line())
+                                hover_border: .Some(c_accent())
+                                border_w: 1.0
+                                radius: 6.0
+                                pad: ui.Insets.xy(10.0, 6.0)
+                                transition: tr_ui()
+                                animate: true
+                            })
+                            v.row("em_hit_${i}", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0, style: row_st }) { mut v =>
+                                v.col("em_ht_${i}", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                                    v.text("em_hn_${i}", hit.name, bs)
+                                    v.text("em_hi_${i}", "Steam AppID ${hit.appid}", ms)
+                                }
+                                secondary_btn(mut v, "em_hu_${i}", "Use", .PickSteamSuggestion { appid: hit.appid.clone(), name: hit.name.clone() })
+                            }
+                        }
+                    }
+                } else if (s.edit_search_done) {
+                    v.text("em_srch_none", "No Steam matches found. Try a shorter name.", ms)
+                } else if (!s.edit_game_steam_appid.is_empty() && !has_prev) {
+                    v.row("em_match_row", ui.Box { align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+                        v.text("em_match_t", "Matched Steam AppID ${s.edit_game_steam_appid}", ms)
+                        soft_danger_btn(mut v, "em_clr_match2", "Clear Match", .ClearSteamMatch)
+                    }
+                }
+            }
+
+            v.col("em_exe_grp", ui.Box { gap: 5.0 }) { mut v =>
+                v.text("em_exe_l", "EXECUTABLE (RELATIVE TO GAME FOLDER)", sl)
+                v.row("em_exe_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.field("em_exe_in", "e.g. Binaries\\Win64\\Game.exe", s.edit_game_exe, ui.FieldSpec { style: inp }, { move val => .SetEditGameExe { val } })
+                    secondary_btn(mut v, "em_exe_pick", "Pick exe", .PickEditGameExe)
+                }
+            }
+
+            v.row("em_btns", ui.Box { w: .Fill, justify: .End, gap: 8.0, align: .Center }) { mut v =>
+                secondary_btn(mut v, "em_cancel", "Cancel", .CloseHostGameEditor)
+                primary_btn(mut v, "em_save", "Save", .SaveHostGameConfig)
+            }
+        }
+    }
+}
+
 // =============================================================================
 // State Helpers & Event Handler
 // =============================================================================
@@ -1550,6 +1877,16 @@ priv fn ensure_free_letter_defaults(mut s: AppState) {
     if (!s.free_letters.contains(norm_v)) {
         let pick_v = if (s.free_letters.contains("V:")) { "V:" } else { s.free_letters[s.free_letters.len() - 1].clone() }
         s.vhdx_letter = pick_v
+    }
+}
+
+priv fn clear_host_scan_if_changed(mut s: AppState) {
+    let dir = s.host_drive.trim()
+    if (!bshare.protocol.equals_ci(s.host_scanned_dir, dir)) {
+        s.host_scanned_dir = ""
+        s.host_games = []
+        s.host_scan_busy = false
+        s.host_scan_done = false
     }
 }
 
@@ -1611,6 +1948,35 @@ priv fn on_msg(
                 if (rt.update_available && !s.update_dismissed && s.update_tag.is_empty()) {
                     s.update_tag = rt.update_tag.clone()
                     s.update_url = rt.update_url.clone()
+                }
+                if (rt.host_scan_dirty) {
+                    rt.host_scan_dirty = false
+                    if (bshare.protocol.equals_ci(rt.host_scan_dir, s.host_drive.trim())) {
+                        s.host_scan_busy = rt.host_scan_busy
+                        s.host_scan_done = true
+                        s.host_scanned_dir = rt.host_scan_dir.clone()
+                        s.host_games = rt.host_scan_games.clone()
+                    }
+                }
+                if (rt.host_search_dirty) {
+                    rt.host_search_dirty = false
+                    s.edit_search_busy = rt.host_search_busy
+                    s.edit_search_done = true
+                    s.edit_search_results = rt.host_search_results.clone()
+                }
+                if (rt.host_meta_dirty) {
+                    rt.host_meta_dirty = false
+                    s.edit_meta_busy = rt.host_meta_busy
+                    if (!s.edit_game_appid.is_empty() &&
+                        rt.host_meta_appid == s.edit_game_appid &&
+                        rt.host_meta_steam_appid == s.edit_game_steam_appid) {
+                        if (!rt.host_meta_banner_out.is_empty()) {
+                            s.edit_banner_path = rt.host_meta_banner_out.clone()
+                        }
+                        if (s.edit_game_exe.trim().is_empty() && !rt.host_meta_exe_out.is_empty()) {
+                            s.edit_game_exe = rt.host_meta_exe_out.clone()
+                        }
+                    }
                 }
                 s.cli_launching_appid = rt.cli_launching_appid.clone()
                 s.cli_running_pids = rt.cli_running_pids.clone()
@@ -1733,20 +2099,216 @@ priv fn on_msg(
             s.status_is_err = false
         }
         .PickAdapter { ip } => s.host_ip = ip
-        .SetSharePath { path } => s.host_drive = path
+        .SetSharePath { path } => {
+            s.host_drive = path
+            clear_host_scan_if_changed(mut s)
+        }
         .BrowseShareFolder => {
             let p = bshare.win.pick_folder("Select Game Folder to Share")
             if (!p.is_empty()) {
                 s.host_drive = p
+                clear_host_scan_if_changed(mut s)
             }
         }
         .BrowseShareVhdx => {
             let p = bshare.win.pick_file("Select Virtual Hard Disk", "*.vhdx;*.vhd")
-            if (!p.is_empty()) { s.host_drive = p }
+            if (!p.is_empty()) {
+                s.host_drive = p
+                clear_host_scan_if_changed(mut s)
+            }
         }
         .UseSteamDir { path } => {
             s.host_drive = path.clone()
+            clear_host_scan_if_changed(mut s)
+            s.host_scan_busy = true
+            s.host_scan_done = false
+            s.host_scanned_dir = path.clone()
+            s.host_games = []
+            rt_mutex.with_mutex { rt =>
+                rt.host_scan_seq += 1
+                rt.host_scan_dir = path.clone()
+                rt.host_scan_req = true
+                rt.host_scan_busy = true
+                rt.host_scan_dirty = false
+            }
             push_ui_log(mut s, "OK", "Selected Steam library: ${path}")
+        }
+        .RescanHostGames => {
+            let dir = s.host_drive.trim()
+            if (dir.is_empty()) { return }
+            s.host_scan_busy = true
+            s.host_scan_done = false
+            s.host_scanned_dir = dir.clone()
+            s.host_games = []
+            rt_mutex.with_mutex { rt =>
+                rt.host_scan_seq += 1
+                rt.host_scan_dir = dir
+                rt.host_scan_req = true
+                rt.host_scan_busy = true
+                rt.host_scan_dirty = false
+            }
+            push_ui_log(mut s, "INFO", "Scanning folder for games...")
+        }
+        .ExcludeHostGame { appid } => {
+            let _ = bshare.library.save_excluded_game(appid.clone())
+            for i in 0..s.host_games.len() {
+                if (s.host_games[i].appid == appid) {
+                    s.host_games[i].hidden = true
+                    break
+                }
+            }
+            if (s.host_active) {
+                rt_mutex.with_mutex { rt =>
+                    rt.host_cfg_refresh_req = true
+                }
+            }
+            push_ui_log(mut s, "OK", "Marked as hidden — clients won't see it.")
+        }
+        .UnhideHostGame { appid } => {
+            let _ = bshare.library.remove_excluded_game(appid.clone())
+            for i in 0..s.host_games.len() {
+                if (s.host_games[i].appid == appid) {
+                    s.host_games[i].hidden = false
+                    break
+                }
+            }
+            if (s.host_active) {
+                rt_mutex.with_mutex { rt =>
+                    rt.host_cfg_refresh_req = true
+                }
+            }
+            push_ui_log(mut s, "OK", "Game is visible to clients again.")
+        }
+        .OpenHostGameEditor { appid } => {
+            for i in 0..s.host_games.len() {
+                if (s.host_games[i].appid == appid) {
+                    let g = s.host_games[i].clone()
+                    s.edit_game_appid = g.appid.clone()
+                    s.edit_game_folder = g.folder_path.clone()
+                    s.edit_game_name = g.name.clone()
+                    s.edit_game_steam_appid = g.steam_appid.clone()
+                    s.edit_game_exe = g.exe_rel.clone()
+                    s.edit_search_query = g.name.clone()
+                    s.edit_search_results = []
+                    s.edit_search_busy = false
+                    s.edit_search_done = false
+                    s.edit_meta_busy = false
+                    s.edit_banner_path = if (!g.steam_appid.is_empty()) {
+                        bshare.library.find_cached_banner(g.steam_appid)
+                    } else {
+                        ""
+                    }
+                    break
+                }
+            }
+        }
+        .CloseHostGameEditor => {
+            s.edit_game_appid = ""
+            s.edit_game_folder = ""
+            s.edit_game_name = ""
+            s.edit_game_steam_appid = ""
+            s.edit_game_exe = ""
+            s.edit_search_query = ""
+            s.edit_search_results = []
+            s.edit_search_busy = false
+            s.edit_search_done = false
+            s.edit_meta_busy = false
+            s.edit_banner_path = ""
+        }
+        .SetEditGameName { val } => s.edit_game_name = val
+        .SetEditGameExe { val } => s.edit_game_exe = val
+        .PickEditGameExe => {
+            let init_dir = if (!s.edit_game_folder.is_empty()) { s.edit_game_folder.clone() } else { s.host_drive.clone() }
+            let p = bshare.win.pick_file_in_dir("Select Game Executable", "*.exe", init_dir)
+            if (!p.is_empty()) {
+                s.edit_game_exe = bshare.library.relative_exe_path(init_dir, p)
+            }
+        }
+        .SetEditSearchQuery { val } => s.edit_search_query = val
+        .SearchSteamForGame => {
+            let q = s.edit_search_query.trim()
+            if (q.is_empty()) {
+                push_ui_log(mut s, "ERR", "Enter a game name to search on Steam.")
+                return
+            }
+            s.edit_search_busy = true
+            s.edit_search_done = false
+            s.edit_search_results = []
+            rt_mutex.with_mutex { rt =>
+                rt.host_search_seq += 1
+                rt.host_search_query = q
+                rt.host_search_req = true
+                rt.host_search_busy = true
+                rt.host_search_dirty = false
+            }
+        }
+        .PickSteamSuggestion { appid, name } => {
+            s.edit_game_steam_appid = appid.clone()
+            s.edit_game_name = name.clone()
+            s.edit_search_results = []
+            s.edit_search_done = false
+            let cached_bp = bshare.library.find_cached_banner(appid)
+            s.edit_banner_path = cached_bp.clone()
+            s.edit_meta_busy = true
+            let g_appid = s.edit_game_appid.clone()
+            let g_dir = s.edit_game_folder.clone()
+            rt_mutex.with_mutex { rt =>
+                rt.host_meta_appid = g_appid
+                rt.host_meta_steam_appid = appid
+                rt.host_meta_dir = g_dir
+                rt.host_meta_banner_out = ""
+                rt.host_meta_exe_out = ""
+                rt.host_meta_req = true
+                rt.host_meta_busy = true
+                rt.host_meta_dirty = false
+            }
+        }
+        .ClearSteamMatch => {
+            s.edit_game_steam_appid = ""
+            s.edit_banner_path = ""
+            s.edit_meta_busy = false
+        }
+        .SaveHostGameConfig => {
+            if (s.edit_game_appid.is_empty()) { return }
+            let appid = s.edit_game_appid.clone()
+            let name = s.edit_game_name.trim()
+            let sid = s.edit_game_steam_appid.trim()
+            let exe = s.edit_game_exe.trim()
+            let ok_meta = bshare.library.save_game_meta_override(appid.clone(), name.clone(), sid)
+            let ok_exe = if (!exe.is_empty()) {
+                bshare.library.save_exe_override(appid.clone(), exe.clone())
+            } else {
+                true
+            }
+            for i in 0..s.host_games.len() {
+                if (s.host_games[i].appid == appid) {
+                    if (!name.is_empty()) { s.host_games[i].name = name.clone() }
+                    s.host_games[i].steam_appid = sid.clone()
+                    if (!exe.is_empty()) { s.host_games[i].exe_rel = exe.clone() }
+                    break
+                }
+            }
+            if (s.host_active) {
+                rt_mutex.with_mutex { rt =>
+                    rt.host_cfg_refresh_req = true
+                }
+            }
+            s.edit_game_appid = ""
+            s.edit_game_folder = ""
+            s.edit_game_name = ""
+            s.edit_game_steam_appid = ""
+            s.edit_game_exe = ""
+            s.edit_search_query = ""
+            s.edit_search_results = []
+            s.edit_search_busy = false
+            s.edit_search_done = false
+            s.edit_meta_busy = false
+            s.edit_banner_path = ""
+            if (ok_meta && ok_exe) {
+                push_ui_log(mut s, "OK", "Saved game config for '${name}'.")
+            } else {
+                push_ui_log(mut s, "ERR", "Could not save all game settings to cache.")
+            }
         }
         .StartHost => {
             if (s.host_active) { return }
@@ -1754,15 +2316,34 @@ priv fn on_msg(
                 push_ui_log(mut s, "ERR", "Choose your Wi-Fi or Ethernet connection first.")
             } else if (s.host_drive.is_empty()) {
                 push_ui_log(mut s, "ERR", "Pick a game folder or virtual drive first.")
+            } else if (bshare.nbd_srv.needs_physical_drive_confirm(s.host_drive)) {
+                s.confirm_physical_drive = s.host_drive.trim()
             } else {
                 s.host_nbd_status = "Starting your share..."
                 rt_mutex.with_mutex { rt =>
                     rt.host_ip = s.host_ip.clone()
                     rt.host_drive = s.host_drive.clone()
+                    rt.host_allow_physical = false
                     rt.host_nbd_status = "Starting host export..."
                     rt.host_start_req = true
                 }
             }
+        }
+        .ConfirmSharePhysical => {
+            let drv = s.confirm_physical_drive.clone()
+            s.confirm_physical_drive = ""
+            if (s.host_active || drv.is_empty()) { return }
+            s.host_nbd_status = "Starting your share..."
+            rt_mutex.with_mutex { rt =>
+                rt.host_ip = s.host_ip.clone()
+                rt.host_drive = drv
+                rt.host_allow_physical = true
+                rt.host_nbd_status = "Starting host export..."
+                rt.host_start_req = true
+            }
+        }
+        .CancelSharePhysical => {
+            s.confirm_physical_drive = ""
         }
         .StopHost => {
             host_stop.with { a => a.store(true, .Release) }
@@ -2008,6 +2589,37 @@ pub fn main() -> u8 {
         }
     }
 
+    // Native self-elevation: prompt for UAC directly even when built without an external manifest script.
+    let uac_retry = false
+    for i in 0..args.len() {
+        if (args[i] == "--uac-retry") {
+            uac_retry = true
+            break
+        }
+    }
+    let elevated = provide { bshare.platform.WinNative } {
+        bshare.platform.WinNative.is_elevated() != 0
+    }
+    if (!elevated) {
+        if (!uac_retry) {
+            let rrc = provide { bshare.platform.WinNative } {
+                bshare.platform.WinNative.relaunch_elevated()
+            }
+            if (rrc == 0) {
+                return 0
+            }
+            if (rrc == 1) {
+                return 1
+            }
+        }
+        provide { bshare.platform.WinNative } {
+            let t = "LanHare — Administrator Required"
+            let m = "LanHare needs Administrator privileges to share drives and mount LAN games. Please right-click LanHare and choose \"Run as administrator\"."
+            bshare.platform.WinNative.msgbox_error(std.bytes.of_str(t), std.bytes.of_str(m))
+        }
+        return 1
+    }
+
     provide { std.tasks.PoolTasks, ui.WindowHost, bshare.platform.WinNative } {
         let rt_mutex = std.sync.Shared.new_mutex(bshare.session.RuntimeState.new())
         let host_stop = std.sync.Shared.new_atomic<bool>(false)
@@ -2076,6 +2688,35 @@ pub fn main() -> u8 {
                     if (!icon_set && hwnd != 0) {
                         icon_set = true
                         let _ = bshare.platform.WinNative.set_lanhare_icon(hwnd)
+                    }
+                    // Manage host editor banner preview GPU texture
+                    if (init.edit_banner_path != init.edit_banner_loaded_path) {
+                        if (!init.edit_banner_id.is_none()) {
+                            let old_id = init.edit_banner_id
+                            let _ = runner.with_window(ui.app.MAIN) { mut win =>
+                                win.release_image(old_id)
+                            }
+                            init.edit_banner_id = ui.ImageId.none()
+                        }
+                        init.edit_banner_loaded_path = init.edit_banner_path.clone()
+                        if (!init.edit_banner_path.is_empty()) {
+                            let raw_pv = bshare.win.read_file_bytes(init.edit_banner_path)
+                            if (!raw_pv.is_empty()) {
+                                if ((try { image.decode(raw_pv, image.Caps.default())? }).ok() is .Some(decoded)) {
+                                    let expected = decoded.w.to_u64() * decoded.h.to_u64() * 4
+                                    if (decoded.w > 0 && decoded.h > 0 && decoded.pixels.len() == expected) {
+                                        let new_id = ui.ImageId.none()
+                                        let _ = runner.with_window(ui.app.MAIN) { mut win =>
+                                            new_id = win.upload_image(decoded.pixels, decoded.w.to_u64(), decoded.h.to_u64())
+                                        }
+                                        if (!new_id.is_none()) {
+                                            init.edit_banner_id = new_id
+                                            runner.invalidate(ui.app.MAIN)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     // Release GPU banner textures on disconnect
                     if (!init.cli_connected && (!init.cli_banner_ids.is_empty() || !init.cli_banner_failed.is_empty())) {

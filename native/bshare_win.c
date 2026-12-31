@@ -2655,7 +2655,7 @@ int32_t bsw_set_hidden(const uint8_t *path, size_t len) {
     return ok ? 0 : -1;
 }
 
-uint64_t bsw_open_raw_vhd_volume(const uint8_t *drive_letter, size_t letter_len, uint64_t *size_out, size_t size_len, int32_t *err_out, size_t err_len) {
+uint64_t bsw_open_raw_vhd_volume(const uint8_t *drive_letter, size_t letter_len, int32_t allow_physical, uint64_t *size_out, size_t size_len, int32_t *err_out, size_t err_len) {
     if (size_out && size_len > 0) *size_out = 0;
     if (err_out && err_len > 0) *err_out = 0;
     if (!drive_letter || letter_len < 1 || !isalpha(drive_letter[0])) {
@@ -2677,19 +2677,21 @@ uint64_t bsw_open_raw_vhd_volume(const uint8_t *drive_letter, size_t letter_len,
         if (err_out && err_len > 0) *err_out = (e == ERROR_ACCESS_DENIED) ? 3 : 4; // 3 = admin required
         return 0;
     }
-    STORAGE_PROPERTY_QUERY q;
-    memset(&q, 0, sizeof(q));
-    q.PropertyId = StorageDeviceProperty;
-    q.QueryType = PropertyStandardQuery;
-    uint8_t qbuf[512];
-    memset(qbuf, 0, sizeof(qbuf));
     DWORD ret = 0;
-    if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), qbuf, sizeof(qbuf), &ret, NULL) ||
-        ret < sizeof(STORAGE_DEVICE_DESCRIPTOR) ||
-        ((STORAGE_DEVICE_DESCRIPTOR *)qbuf)->BusType != 15) {
-        CloseHandle(h);
-        if (err_out && err_len > 0) *err_out = 5; // physical SSD blocked for privacy
-        return 0;
+    if (!allow_physical) {
+        STORAGE_PROPERTY_QUERY q;
+        memset(&q, 0, sizeof(q));
+        q.PropertyId = StorageDeviceProperty;
+        q.QueryType = PropertyStandardQuery;
+        uint8_t qbuf[512];
+        memset(qbuf, 0, sizeof(qbuf));
+        if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), qbuf, sizeof(qbuf), &ret, NULL) ||
+            ret < sizeof(STORAGE_DEVICE_DESCRIPTOR) ||
+            ((STORAGE_DEVICE_DESCRIPTOR *)qbuf)->BusType != 15) {
+            CloseHandle(h);
+            if (err_out && err_len > 0) *err_out = 5; // physical SSD/partition requires confirmation
+            return 0;
+        }
     }
     GET_LENGTH_INFORMATION li;
     memset(&li, 0, sizeof(li));
@@ -3392,6 +3394,65 @@ int32_t bsw_is_elevated(void) {
     return is_elevated_token();
 }
 
+int32_t bsw_relaunch_elevated(void) {
+    wchar_t exe[MAX_PATH * 2];
+    DWORD n = GetModuleFileNameW(NULL, exe, (DWORD)(sizeof(exe) / sizeof(exe[0])));
+    if (n == 0 || n >= (DWORD)(sizeof(exe) / sizeof(exe[0]))) return -1;
+
+    wchar_t dir[MAX_PATH * 2];
+    wcscpy(dir, exe);
+    wchar_t *slash = wcsrchr(dir, L'\\');
+    if (slash) *slash = L'\0';
+
+    const wchar_t *cmdline = GetCommandLineW();
+    const wchar_t *args = L"";
+    if (cmdline) {
+        if (cmdline[0] == L'"') {
+            const wchar_t *endq = wcschr(cmdline + 1, L'"');
+            args = endq ? (endq + 1) : L"";
+        } else {
+            const wchar_t *sp = wcschr(cmdline, L' ');
+            args = sp ? sp : L"";
+        }
+        while (*args == L' ') args++;
+    }
+
+    size_t cap = wcslen(args) + 32;
+    wchar_t *params = (wchar_t *)calloc(cap, sizeof(wchar_t));
+    if (!params) return -2;
+    if (args[0] != L'\0') {
+        swprintf(params, cap, L"%ls --uac-retry", args);
+    } else {
+        wcscpy(params, L"--uac-retry");
+    }
+
+    SHELLEXECUTEINFOW sei;
+    memset(&sei, 0, sizeof(sei));
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exe;
+    sei.lpParameters = params;
+    sei.lpDirectory = (dir[0] != L'\0') ? dir : NULL;
+    sei.nShow = SW_SHOWNORMAL;
+
+    BOOL ok = ShellExecuteExW(&sei);
+    DWORD err = ok ? 0 : GetLastError();
+    free(params);
+    if (!ok) {
+        return (err == ERROR_CANCELLED) ? 1 : -3;
+    }
+    return 0;
+}
+
+void bsw_msgbox_error(const uint8_t *title, size_t title_len, const uint8_t *msg, size_t msg_len) {
+    wchar_t *wt = utf8_to_wide_alloc(title, title_len);
+    wchar_t *wm = utf8_to_wide_alloc(msg, msg_len);
+    MessageBoxW(NULL, wm ? wm : L"Administrator privileges are required.", wt ? wt : L"LanHare", MB_OK | MB_ICONERROR);
+    free(wt);
+    free(wm);
+}
+
 int32_t bsw_run_ps_hidden(const uint8_t *script, size_t script_len, int32_t elevated, uint8_t *out, size_t out_len) {
     wchar_t tmpdir[MAX_PATH] = {0};
     GetTempPathW(MAX_PATH, tmpdir);
@@ -3552,12 +3613,79 @@ int32_t bsw_pick_file_in_dir(
     wchar_t *wext = utf8_to_wide_alloc(filter_ext, ext_len);
     wchar_t *winit = (init_dir && dir_len > 0) ? utf8_to_wide_alloc(init_dir, dir_len) : NULL;
     if (winit) {
+        size_t wlen = wcslen(winit);
+        for (size_t i = 0; i < wlen; i++) {
+            if (winit[i] == L'/') winit[i] = L'\\';
+        }
+        while (wlen > 3 && winit[wlen - 1] == L'\\') {
+            winit[--wlen] = L'\0';
+        }
         DWORD attr = GetFileAttributesW(winit);
         if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
             free(winit);
             winit = NULL;
         }
     }
+
+    // Use modern IFileOpenDialog with SetFolder() so Windows ALWAYS opens in the game's
+    // root folder instead of overriding lpstrInitialDir with the process's last-visited MRU.
+    HRESULT hr_co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IFileOpenDialog *dlg = NULL;
+    HRESULT hr_dlg = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&dlg);
+    if (SUCCEEDED(hr_dlg) && dlg) {
+        int32_t res_len = 0;
+        DWORD opts = 0;
+        if (SUCCEEDED(IFileOpenDialog_GetOptions(dlg, &opts))) {
+            IFileOpenDialog_SetOptions(dlg, opts | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+        }
+        IFileOpenDialog_SetTitle(dlg, wtitle ? wtitle : L"Select File");
+
+        wchar_t spec_label[128];
+        if (wext && wext[0]) {
+            swprintf(spec_label, 128, L"Files (%ls)", wext);
+            COMDLG_FILTERSPEC specs[2] = {
+                { spec_label, wext },
+                { L"All Files (*.*)", L"*.*" },
+            };
+            IFileOpenDialog_SetFileTypes(dlg, 2, specs);
+            IFileOpenDialog_SetFileTypeIndex(dlg, 1);
+        } else {
+            COMDLG_FILTERSPEC specs[1] = {
+                { L"All Files (*.*)", L"*.*" },
+            };
+            IFileOpenDialog_SetFileTypes(dlg, 1, specs);
+            IFileOpenDialog_SetFileTypeIndex(dlg, 1);
+        }
+
+        if (winit && winit[0]) {
+            IShellItem *psi = NULL;
+            if (SUCCEEDED(SHCreateItemFromParsingName(winit, NULL, &IID_IShellItem, (void **)&psi)) && psi) {
+                IFileOpenDialog_SetFolder(dlg, psi);
+                IShellItem_Release(psi);
+            }
+        }
+
+        if (SUCCEEDED(IFileOpenDialog_Show(dlg, GetActiveWindow()))) {
+            IShellItem *item = NULL;
+            if (SUCCEEDED(IFileOpenDialog_GetResult(dlg, &item)) && item) {
+                PWSTR path = NULL;
+                if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path)) && path) {
+                    res_len = wide_to_utf8_buf(path, out, out_len);
+                    CoTaskMemFree(path);
+                }
+                IShellItem_Release(item);
+            }
+        }
+        IFileOpenDialog_Release(dlg);
+        if (hr_co == S_OK || hr_co == S_FALSE) CoUninitialize();
+        free(wtitle);
+        free(wext);
+        free(winit);
+        return res_len;
+    }
+    if (hr_co == S_OK || hr_co == S_FALSE) CoUninitialize();
+
+    // Fallback to legacy GetOpenFileNameW only if COM dialog creation fails
     wchar_t filter[256];
     memset(filter, 0, sizeof(filter));
     if (wext && wext[0]) {

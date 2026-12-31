@@ -74,7 +74,7 @@ int32_t  bsw_mkdir_all(const uint8_t *path, size_t len);
 int32_t  bsw_delete_file(const uint8_t *path, size_t len);
 int32_t  bsw_set_hidden(const uint8_t *path, size_t len);
 
-uint64_t bsw_open_raw_vhd_volume(const uint8_t *drive_letter, size_t letter_len, uint64_t *size_out, size_t size_len, int32_t *err_out, size_t err_len);
+uint64_t bsw_open_raw_vhd_volume(const uint8_t *drive_letter, size_t letter_len, int32_t allow_physical, uint64_t *size_out, size_t size_len, int32_t *err_out, size_t err_len);
 uint64_t bsw_open_file_rw(const uint8_t *path, size_t path_len, int32_t create_mode);
 uint64_t bsw_open_file_ro(const uint8_t *path, size_t path_len);
 int32_t  bsw_read_path_at(const uint8_t *path, size_t path_len, uint64_t offset, uint8_t *buf, size_t len);
@@ -115,6 +115,8 @@ int32_t  bsw_sem_wait(uint64_t handle, uint32_t timeout_ms);
 void     bsw_sem_close(uint64_t handle);
 
 int32_t  bsw_is_elevated(void);
+int32_t  bsw_relaunch_elevated(void);
+void     bsw_msgbox_error(const uint8_t *title, size_t title_len, const uint8_t *msg, size_t msg_len);
 int32_t  bsw_run_ps_hidden(const uint8_t *script, size_t script_len, int32_t elevated, uint8_t *out, size_t out_len);
 int32_t  bsw_run_diskpart(const uint8_t *script, size_t script_len, uint8_t *err_out, size_t err_cap);
 int32_t  bsw_pick_folder(const uint8_t *title, size_t title_len, uint8_t *out, size_t out_len);

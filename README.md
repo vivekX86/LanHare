@@ -1,6 +1,6 @@
-# LanHare
+# LanHare — Play Steam & Normal Games Over LAN Simultaneously
 
-Share a game folder, Steam library, or `.VHD`/`.VHDX` virtual drive over your local network and play from another PC without re-downloading.
+Share a game from one PC to another over your local network and play simultaneously — works with both **Steam** and **normal (non-Steam)** games without re-downloading.
 
 Built in [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and C as a native Windows app.
 

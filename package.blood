@@ -22,7 +22,7 @@ Package {
     }
     windows: Windows {
         product: "LanHare"
-        description: "LanHare - Fast LAN Game & Drive Sharing"
+        description: "LanHare - Share Steam & Normal Games Over LAN to Play Simultaneously"
         company: "LanHare"
         copyright: "LanHare"
     }

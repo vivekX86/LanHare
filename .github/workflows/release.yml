@@ -53,9 +53,13 @@ jobs:
           "exe_name=$exeName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           Write-Host "Building $exeName"
 
+      - name: Setup MSVC Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Check & Test
         shell: pwsh
         run: |
+          blood pkg fetch
           blood check --all-errors
           blood test
 
